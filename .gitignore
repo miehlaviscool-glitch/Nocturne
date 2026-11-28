@@ -1,0 +1,30 @@
+# Generated Xcode project (always regenerate via `xcodegen generate`)
+*.xcodeproj/
+*.xcworkspace/
+!*.xcworkspace/contents.xcworkspacedata
+
+# Build & packaging outputs
+build/
+DerivedData/
+Payload/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+
+# SwiftPM & caches
+.swiftpm/
+.build/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# OS metadata
+.DS_Store
+Thumbs.db
