@@ -421,13 +421,14 @@ private final class CaptureSessionController: @unchecked Sendable {
                     AVCaptureDevice.currentISO
                 }
 
-                let targetDuration: CMTime = if controls.shutterMode == .manual {
+                let targetDuration: CMTime
+                if controls.shutterMode == .manual {
                     let minS = CMTimeGetSeconds(format.minExposureDuration)
                     let maxS = CMTimeGetSeconds(format.maxExposureDuration)
                     let clampedS = max(minS, min(maxS, controls.manualShutterSeconds))
-                    CMTimeMakeWithSeconds(clampedS, preferredTimescale: 1_000_000_000)
+                    targetDuration = CMTimeMakeWithSeconds(clampedS, preferredTimescale: 1_000_000_000)
                 } else {
-                    AVCaptureDevice.currentExposureDuration
+                    targetDuration = AVCaptureDevice.currentExposureDuration
                 }
 
                 if device.isExposureModeSupported(.custom) {

@@ -181,12 +181,12 @@ actor PhotoLibrarySaver {
 
         let dateFormatter = DateFormatter()
         dateFormatter.calendar = Calendar(identifier: .gregorian)
-        dateFormatter.timeZone = TimeZone(secondsFromZero: 0)
+        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
         dateFormatter.dateFormat = "yyyy:MM:dd"
 
         let timeFormatter = DateFormatter()
         timeFormatter.calendar = Calendar(identifier: .gregorian)
-        timeFormatter.timeZone = TimeZone(secondsFromZero: 0)
+        timeFormatter.timeZone = TimeZone(secondsFromGMT: 0)
         timeFormatter.dateFormat = "HH:mm:ss.SS"
 
         var gps: [CFString: Any] = [
