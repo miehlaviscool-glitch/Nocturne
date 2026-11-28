@@ -160,4 +160,101 @@ final class NocturneTests: XCTestCase {
         XCTAssertEqual(proWide.maxPhotoMegapixels, 49)
         XCTAssertEqual(proWide.availableFormats, [.heif, .jpeg, .bayerRAW, .appleProRAW, .rawPlusHEIF])
     }
+
+    // MARK: - Milestone 3: Histogram, Horizon Level & Tripod Stability
+
+    func testHistogramDownsamplingAndClippingWarnings() {
+        var r = [UInt](repeating: 0, count: 256)
+        var g = [UInt](repeating: 0, count: 256)
+        var b = [UInt](repeating: 0, count: 256)
+
+        // 500 mid-tone pixels, 300 shadow-clipped pixels, 200 highlight-clipped pixels (total 1000)
+        r[120] = 500; g[120] = 500; b[120] = 500
+        r[1] = 300; g[1] = 300; b[1] = 300
+        r[254] = 200; g[254] = 200; b[254] = 200
+
+        let snap = HistogramMath.buildSnapshot(red256: r, green256: g, blue256: b, targetBins: 64)
+        XCTAssertEqual(snap.red.count, 64)
+        XCTAssertEqual(snap.luma.count, 64)
+        XCTAssertEqual(snap.highlightClipPercent, 20.0, accuracy: 0.5)
+        XCTAssertEqual(snap.shadowClipPercent, 30.0, accuracy: 0.5)
+        XCTAssertTrue(snap.hasHighlightClipping)
+        XCTAssertTrue(snap.hasShadowClipping)
+    }
+
+    func testHorizonMathRollAndZenithAltitude() {
+        // Perfectly upright portrait: gravity = (0, -1, 0)
+        let uprightRoll = HorizonMath.rollDegrees(gravityX: 0, gravityY: -1, gravityZ: 0, interfaceRotationAngle: 90)
+        XCTAssertEqual(uprightRoll, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(HorizonMath.cameraAltitudeDegrees(gravityZ: 0), 0.0, accuracy: 1e-6)
+
+        // Tilted 30 degrees in portrait
+        let rad = 30.0 * .pi / 180.0
+        let tiltedRoll = HorizonMath.rollDegrees(gravityX: sin(rad), gravityY: -cos(rad), gravityZ: 0, interfaceRotationAngle: 90)
+        XCTAssertEqual(tiltedRoll, 30.0, accuracy: 1e-4)
+
+        // Pointing straight at zenith: gravity = (0, 0, 1)
+        let zenithRoll = HorizonMath.rollDegrees(gravityX: 0, gravityY: 0, gravityZ: 1, interfaceRotationAngle: 90)
+        XCTAssertEqual(zenithRoll, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(HorizonMath.cameraAltitudeDegrees(gravityZ: 1.0), 90.0, accuracy: 1e-6)
+    }
+
+    func testTripodStabilityAnalyzerTransitions() {
+        var analyzer = TripodStabilityAnalyzer(
+            windowSeconds: 1.0,
+            requiredStillSeconds: 1.5,
+            maxStillRotationRadPerSec: 0.02,
+            maxStillAccelG: 0.02
+        )
+
+        var state: TripodStabilityState = .handheld
+        // Feed handheld shaky motion
+        for i in 0..<10 {
+            let sample = MotionSample(
+                timestamp: Double(i) * 0.1,
+                gravityX: 0, gravityY: -1, gravityZ: 0,
+                pitchRadians: 0, rollRadians: 0, yawRadians: 0,
+                rotationRateMagnitude: 0.25,
+                userAccelerationMagnitude: 0.15
+            )
+            state = analyzer.ingest(sample)
+        }
+        XCTAssertEqual(state, .handheld)
+
+        // Feed still tripod motion for 0.8s -> stabilizing
+        for i in 10..<28 {
+            let sample = MotionSample(
+                timestamp: Double(i) * 0.1,
+                gravityX: 0, gravityY: -1, gravityZ: 0,
+                pitchRadians: 0, rollRadians: 0, yawRadians: 0,
+                rotationRateMagnitude: 0.002,
+                userAccelerationMagnitude: 0.002
+            )
+            state = analyzer.ingest(sample)
+        }
+        XCTAssertEqual(state, .stabilizing)
+
+        // Continue still motion past requiredStillSeconds -> tripodLocked
+        for i in 28..<45 {
+            let sample = MotionSample(
+                timestamp: Double(i) * 0.1,
+                gravityX: 0, gravityY: -1, gravityZ: 0,
+                pitchRadians: 0, rollRadians: 0, yawRadians: 0,
+                rotationRateMagnitude: 0.001,
+                userAccelerationMagnitude: 0.001
+            )
+            state = analyzer.ingest(sample)
+        }
+        XCTAssertEqual(state, .tripodLocked)
+
+        // Sudden bump drops back to handheld
+        let bump = MotionSample(
+            timestamp: 4.6,
+            gravityX: 0, gravityY: -1, gravityZ: 0,
+            pitchRadians: 0, rollRadians: 0, yawRadians: 0,
+            rotationRateMagnitude: 0.4,
+            userAccelerationMagnitude: 0.2
+        )
+        XCTAssertEqual(analyzer.ingest(bump), .handheld)
+    }
 }

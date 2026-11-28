@@ -6,6 +6,8 @@ struct ViewfinderView: View {
     let thermalMonitor: ThermalMonitor
     let deviceStatus: DeviceStatusMonitor
     let locationManager: LocationTagManager
+    let motionMonitor: MotionStabilityMonitor
+    let theme: NocturneTheme
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
@@ -26,6 +28,27 @@ struct ViewfinderView: View {
             viewfinderCanvas
                 .ignoresSafeArea()
 
+            // GPU Focus Peaking + Zebra Stripes live overlay
+            if let aidsOverlay = cameraEngine.aidsOverlayImage {
+                Image(decorative: aidsOverlay, scale: 1.0)
+                    .resizable()
+                    .scaledToFill()
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+
+            // Composition grid (Rule of Thirds / Golden Ratio / Crosshair)
+            CompositionGridOverlay(
+                gridType: cameraEngine.aidsConfig.gridType,
+                lineColor: theme.primaryText.opacity(0.24)
+            )
+            .ignoresSafeArea()
+
+            // Digital Horizon Level
+            if cameraEngine.aidsConfig.showHorizonLevel {
+                DigitalHorizonLevelOverlay(monitor: motionMonitor, theme: theme)
+            }
+
             focusReticleOverlay
                 .ignoresSafeArea()
 
@@ -33,9 +56,27 @@ struct ViewfinderView: View {
                 countdownOverlay(seconds: countdown)
             }
 
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
                 topHUD
+                aidsToolbarRow
                 statusBanners
+
+                // Histogram + Focus Loupe row
+                HStack(alignment: .top) {
+                    if cameraEngine.aidsConfig.showHistogram {
+                        LiveHistogramView(histogram: cameraEngine.liveHistogram, theme: theme)
+                    }
+                    Spacer()
+                    if cameraEngine.aidsConfig.focusLoupeEnabled {
+                        FocusLoupeOverlay(
+                            loupeImage: cameraEngine.focusLoupeImage,
+                            theme: theme,
+                            onDismiss: {
+                                cameraEngine.aidsConfig.focusLoupeEnabled = false
+                            }
+                        )
+                    }
+                }
 
                 if cameraEngine.isFocusReticleLocked {
                     aeafLockPill
@@ -50,7 +91,7 @@ struct ViewfinderView: View {
                 lensSelectorBar
 
                 if showManualDrawer {
-                    ManualControlsDrawer(cameraEngine: cameraEngine)
+                    ManualControlsDrawer(cameraEngine: cameraEngine, theme: theme)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -68,6 +109,7 @@ struct ViewfinderView: View {
         .task {
             locationManager.requestWhenInUseAuthorization()
             deviceStatus.refreshStorage()
+            motionMonitor.start()
             cameraEngine.volumeShutterMonitor.onVolumeShutterPressed = {
                 cameraEngine.triggerShutter(
                     location: locationManager.latestLocation,
@@ -82,11 +124,15 @@ struct ViewfinderView: View {
                 deviceStatus.refreshBattery()
                 deviceStatus.refreshStorage()
                 locationManager.startUpdating()
+                motionMonitor.start()
+                theme.reapplyBrightnessIfNeeded()
                 Task {
                     await cameraEngine.handleSceneDidBecomeActive()
                 }
             case .background:
                 locationManager.stopUpdating()
+                motionMonitor.stop()
+                theme.restoreBrightnessIfNeeded()
                 Task {
                     await cameraEngine.handleSceneDidEnterBackground()
                 }
@@ -118,8 +164,11 @@ struct ViewfinderView: View {
                     },
                     onRotationAngleChanged: { angle in
                         currentRotationAngle = angle
+                        motionMonitor.interfaceRotationAngle = Double(angle)
+                        cameraEngine.updateVideoRotationAngle(angle)
                     }
                 )
+                .colorMultiply(theme.isRedNightMode ? Color(red: 1.0, green: 0.22, blue: 0.22) : .white)
                 .accessibilityLabel("Live camera viewfinder. Tap to focus, press and hold to lock exposure and focus.")
             }
         }
@@ -131,13 +180,13 @@ struct ViewfinderView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(
-                        cameraEngine.isFocusReticleLocked ? Color.accentColor : Color.white,
+                        cameraEngine.isFocusReticleLocked ? theme.accent : theme.primaryText,
                         lineWidth: cameraEngine.isFocusReticleLocked ? 2.0 : 1.5
                     )
                     .frame(width: 72, height: 72)
 
                 Circle()
-                    .fill(cameraEngine.isFocusReticleLocked ? Color.accentColor : Color.white)
+                    .fill(cameraEngine.isFocusReticleLocked ? theme.accent : theme.primaryText)
                     .frame(width: 5, height: 5)
             }
             .position(point)
@@ -159,52 +208,54 @@ struct ViewfinderView: View {
             .foregroundStyle(.black)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .background(Color.accentColor, in: Capsule())
+            .background(theme.accent, in: Capsule())
         }
         .accessibilityLabel("Unlock AE and AF lock")
     }
 
-    // MARK: - Top HUD
+    // MARK: - Top HUD & Viewfinder Aids Row
 
     private var topHUD: some View {
         VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                // Brand + live status
-                HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                // Brand + live dot
+                HStack(spacing: 5) {
                     Circle()
                         .fill(statusIndicatorColor)
                         .frame(width: 7, height: 7)
                     Text("NOCTURNE")
                         .font(.caption2.weight(.bold))
-                        .tracking(1.3)
-                        .foregroundStyle(.white)
+                        .tracking(1.2)
+                        .foregroundStyle(theme.primaryText)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(theme.hudBackground, in: Capsule())
 
-                // Capture format selector menu
                 formatMenu
 
-                Spacer(minLength: 4)
+                // Handheld vs Tripod indicator
+                tripodBadge
 
-                // Battery + Storage + Thermal strip
-                HStack(spacing: 8) {
-                    Label("\(deviceStatus.batteryPercent)%", systemImage: deviceStatus.isCharging ? "battery.100.bolt" : "battery.75")
+                Spacer(minLength: 2)
+
+                // Battery + Storage + Thermal
+                HStack(spacing: 7) {
+                    Text("\(deviceStatus.batteryPercent)%")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(deviceStatus.batteryPercent <= 15 ? .red : .white.opacity(0.85))
+                        .foregroundStyle(deviceStatus.batteryPercent <= 15 ? .red : theme.primaryText)
 
                     Text(deviceStatus.formattedStorage)
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(theme.secondaryText)
 
                     Text(thermalMonitor.level.displayLabel)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(thermalTint)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(theme.hudBackground, in: Capsule())
             }
 
             // Live exposure telemetry strip
@@ -243,23 +294,140 @@ struct ViewfinderView: View {
                     Spacer(minLength: 0)
                     Text("\(lens.shortLabel) · \(lens.maxPhotoMegapixels)MP")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(theme.secondaryText)
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(.black.opacity(0.6), in: Capsule())
+            .padding(.vertical, 5)
+            .background(theme.hudBackground, in: Capsule())
         }
+    }
+
+    private var aidsToolbarRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                aidChip(
+                    title: "RED",
+                    icon: "eye.fill",
+                    isActive: theme.isRedNightMode
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    theme.isRedNightMode.toggle()
+                    cameraEngine.aidsConfig.redNightModeEnabled = theme.isRedNightMode
+                }
+
+                aidChip(
+                    title: "HIST",
+                    icon: "chart.bar.fill",
+                    isActive: cameraEngine.aidsConfig.showHistogram
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    cameraEngine.aidsConfig.showHistogram.toggle()
+                }
+
+                aidChip(
+                    title: "PEAK",
+                    icon: "viewfinder",
+                    isActive: cameraEngine.aidsConfig.focusPeakingEnabled
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    cameraEngine.aidsConfig.focusPeakingEnabled.toggle()
+                }
+
+                aidChip(
+                    title: "ZEBRA",
+                    icon: "line.diagonal",
+                    isActive: cameraEngine.aidsConfig.zebrasEnabled
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    cameraEngine.aidsConfig.zebrasEnabled.toggle()
+                }
+
+                aidChip(
+                    title: "LOUPE",
+                    icon: "plus.magnifyingglass",
+                    isActive: cameraEngine.aidsConfig.focusLoupeEnabled
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    cameraEngine.aidsConfig.focusLoupeEnabled.toggle()
+                }
+
+                aidChip(
+                    title: "LEVEL",
+                    icon: "level",
+                    isActive: cameraEngine.aidsConfig.showHorizonLevel
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    cameraEngine.aidsConfig.showHorizonLevel.toggle()
+                }
+
+                aidChip(
+                    title: cameraEngine.aidsConfig.gridType.rawValue.uppercased(),
+                    icon: "grid",
+                    isActive: cameraEngine.aidsConfig.gridType != .off
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    let all = GridOverlayType.allCases
+                    if let idx = all.firstIndex(of: cameraEngine.aidsConfig.gridType) {
+                        cameraEngine.aidsConfig.gridType = all[(idx + 1) % all.count]
+                    }
+                }
+            }
+        }
+    }
+
+    private func aidChip(title: String, icon: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .bold))
+                Text(title)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+            }
+            .foregroundStyle(isActive ? Color.black : theme.primaryText.opacity(0.85))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                isActive ? theme.accent : theme.hudBackground,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isActive ? Color.clear : theme.hudBorder, lineWidth: 1)
+            )
+        }
+        .accessibilityLabel("\(title) \(isActive ? "enabled" : "disabled")")
+    }
+
+    private var tripodBadge: some View {
+        let state = motionMonitor.tripodState
+        let tint: Color = switch state {
+        case .tripodLocked: theme.positiveTint
+        case .stabilizing: theme.warningTint
+        case .handheld: theme.secondaryText
+        }
+
+        return HStack(spacing: 4) {
+            Image(systemName: state.isTripodStable ? "camera.metering.center.weighted" : "hand.raised.fill")
+                .font(.system(size: 9, weight: .bold))
+            Text(state.rawValue)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(theme.hudBackground, in: Capsule())
+        .accessibilityLabel("Stability mode \(state.rawValue)")
     }
 
     private func hudMetric(label: String, value: String, isManual: Bool) -> some View {
         HStack(spacing: 3) {
             Text(label)
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.55))
+                .foregroundStyle(theme.secondaryText)
             Text(value)
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(isManual ? Color.accentColor : .white)
+                .foregroundStyle(isManual ? theme.accent : theme.primaryText)
         }
     }
 
@@ -281,10 +449,10 @@ struct ViewfinderView: View {
         } label: {
             Text(cameraEngine.selectedFormat.shortLabel)
                 .font(.caption2.monospaced().weight(.bold))
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 10)
+                .foregroundStyle(theme.accent)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(theme.hudBackground, in: Capsule())
         }
         .accessibilityLabel("Capture format \(cameraEngine.selectedFormat.displayName)")
     }
@@ -298,22 +466,20 @@ struct ViewfinderView: View {
                 ForEach(cameraEngine.availableLenses) { lens in
                     let isSelected = lens.id == cameraEngine.activeLens?.id
                     Button {
-                        Task {
-                            await cameraEngine.selectLens(lens)
-                        }
+                        Task { await cameraEngine.selectLens(lens) }
                     } label: {
                         Text(lens.shortLabel)
                             .font(.caption2.monospaced().weight(.bold))
-                            .foregroundStyle(isSelected ? .black : .white)
+                            .foregroundStyle(isSelected ? .black : theme.primaryText)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
                             .background(
-                                isSelected ? Color.accentColor : Color.black.opacity(0.6),
+                                isSelected ? theme.accent : theme.hudBackground,
                                 in: Capsule()
                             )
                             .overlay(
                                 Capsule()
-                                    .strokeBorder(.white.opacity(isSelected ? 0 : 0.2), lineWidth: 1)
+                                    .strokeBorder(theme.hudBorder, lineWidth: isSelected ? 0 : 1)
                             )
                     }
                     .accessibilityLabel("Switch to \(lens.localizedName)")
@@ -326,28 +492,27 @@ struct ViewfinderView: View {
 
     private var shutterControlBar: some View {
         HStack(alignment: .center, spacing: 20) {
-            // Last captured photo thumbnail
             ZStack {
                 if let thumb = cameraEngine.lastThumbnail {
                     Image(uiImage: thumb)
                         .resizable()
                         .scaledToFill()
+                        .colorMultiply(theme.isRedNightMode ? Color(red: 1.0, green: 0.25, blue: 0.25) : .white)
                 } else {
                     Image(systemName: "photo.on.rectangle")
                         .font(.title3)
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(theme.secondaryText)
                 }
             }
             .frame(width: 48, height: 48)
-            .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(theme.hudBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(.white.opacity(0.25), lineWidth: 1)
+                    .strokeBorder(theme.hudBorder, lineWidth: 1)
             )
             .accessibilityLabel("Last captured photo preview")
 
-            // Timer / Intervalometer trigger
             Button {
                 HapticsEngine.shared.buttonTap()
                 showTimerSheet = true
@@ -360,8 +525,8 @@ struct ViewfinderView: View {
                 }
                 .foregroundStyle(
                     (cameraEngine.selfTimer != .off || cameraEngine.intervalometer.isEnabled)
-                    ? Color.accentColor
-                    : .white.opacity(0.85)
+                    ? theme.accent
+                    : theme.primaryText.opacity(0.85)
                 )
                 .frame(width: 48, height: 48)
             }
@@ -369,7 +534,6 @@ struct ViewfinderView: View {
 
             Spacer(minLength: 0)
 
-            // Primary Shutter Button
             Button {
                 cameraEngine.triggerShutter(
                     location: locationManager.latestLocation,
@@ -378,7 +542,7 @@ struct ViewfinderView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .strokeBorder(.white, lineWidth: 3.5)
+                        .strokeBorder(theme.primaryText, lineWidth: 3.5)
                         .frame(width: 74, height: 74)
 
                     if cameraEngine.isIntervalometerRunning || cameraEngine.countdownRemaining != nil {
@@ -387,7 +551,7 @@ struct ViewfinderView: View {
                             .frame(width: 28, height: 28)
                     } else {
                         Circle()
-                            .fill(cameraEngine.isCapturing ? Color.accentColor : Color.white)
+                            .fill(cameraEngine.isCapturing ? theme.accent : theme.primaryText)
                             .frame(width: 60, height: 60)
                             .scaleEffect(cameraEngine.isCapturing ? 0.88 : 1.0)
                     }
@@ -402,7 +566,6 @@ struct ViewfinderView: View {
 
             Spacer(minLength: 0)
 
-            // Quick Infinity Focus Lock button
             Button {
                 cameraEngine.toggleInfinityLock()
             } label: {
@@ -413,13 +576,12 @@ struct ViewfinderView: View {
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                 }
                 .foregroundStyle(
-                    cameraEngine.controls.focusMode == .infinityLock ? Color.accentColor : .white.opacity(0.85)
+                    cameraEngine.controls.focusMode == .infinityLock ? theme.accent : theme.primaryText.opacity(0.85)
                 )
                 .frame(width: 48, height: 48)
             }
             .accessibilityLabel("Toggle infinity focus lock")
 
-            // Toggle Pro Manual Drawer
             Button {
                 HapticsEngine.shared.buttonTap()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -432,7 +594,7 @@ struct ViewfinderView: View {
                     Text("PRO")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                 }
-                .foregroundStyle(showManualDrawer ? Color.accentColor : .white.opacity(0.85))
+                .foregroundStyle(showManualDrawer ? theme.accent : theme.primaryText.opacity(0.85))
                 .frame(width: 48, height: 48)
             }
             .accessibilityLabel("Toggle manual controls drawer")
@@ -522,10 +684,10 @@ struct ViewfinderView: View {
     @ViewBuilder
     private var statusBanners: some View {
         if let warning = thermalMonitor.warningMessage {
-            statusBanner(icon: "thermometer.high", text: warning, tint: .orange)
+            statusBanner(icon: "thermometer.high", text: warning, tint: theme.warningTint)
         }
         if case .interrupted(let reason) = cameraEngine.sessionState {
-            statusBanner(icon: "pause.circle.fill", text: reason.displayMessage, tint: .yellow)
+            statusBanner(icon: "pause.circle.fill", text: reason.displayMessage, tint: theme.warningTint)
         }
         if case .failed(let message) = cameraEngine.sessionState {
             errorBanner(message: message)
@@ -535,7 +697,7 @@ struct ViewfinderView: View {
     private func countdownOverlay(seconds: Int) -> some View {
         Text("\(seconds)")
             .font(.system(size: 88, weight: .bold, design: .rounded))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(theme.accent)
             .shadow(color: .black.opacity(0.8), radius: 12)
             .allowsHitTesting(false)
     }
@@ -543,24 +705,24 @@ struct ViewfinderView: View {
     private func toastPill(_ message: String) -> some View {
         Text(message)
             .font(.caption.weight(.medium))
-            .foregroundStyle(.white)
+            .foregroundStyle(theme.primaryText)
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
-            .background(.black.opacity(0.82), in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+            .background(theme.hudBackground, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.hudBorder, lineWidth: 1))
     }
 
     private var permissionDeniedView: some View {
         VStack(spacing: 16) {
             Image(systemName: "camera.fill")
                 .font(.system(size: 44))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(theme.accent)
             Text("Camera Access Required")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryText)
             Text("Nocturne needs access to your iPhone camera to display the live viewfinder and capture sky photography.")
                 .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
             Button {
@@ -573,7 +735,7 @@ struct ViewfinderView: View {
                     .foregroundStyle(.black)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 11)
-                    .background(Color.accentColor, in: Capsule())
+                    .background(theme.accent, in: Capsule())
             }
             .accessibilityLabel("Open iOS Settings to enable camera access")
         }
@@ -585,20 +747,25 @@ struct ViewfinderView: View {
         VStack(spacing: 14) {
             Image(systemName: "moon.stars.fill")
                 .font(.system(size: 52))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(theme.accent)
             Text("Nocturne Pro Camera")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryText)
             Text("iOS Simulator does not expose physical camera hardware. Sideload Nocturne.ipa onto an iPhone for live manual RAW/ProRAW capture.")
                 .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.72))
+                .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             LinearGradient(
-                colors: [Color(red: 0.03, green: 0.05, blue: 0.12), Color.black],
+                colors: [
+                    theme.isRedNightMode
+                    ? Color(red: 0.14, green: 0.01, blue: 0.01)
+                    : Color(red: 0.03, green: 0.05, blue: 0.12),
+                    Color.black
+                ],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -611,12 +778,12 @@ struct ViewfinderView: View {
                 .foregroundStyle(tint)
             Text(text)
                 .font(.caption)
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryText)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(theme.hudBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(tint.opacity(0.5), lineWidth: 1)
@@ -629,17 +796,17 @@ struct ViewfinderView: View {
                 .foregroundStyle(.red)
             Text(message)
                 .font(.caption)
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryText)
             Spacer(minLength: 0)
             Button("Retry") {
                 Task { await cameraEngine.start() }
             }
             .font(.caption.weight(.semibold))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(theme.accent)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(theme.hudBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(.red.opacity(0.5), lineWidth: 1)
@@ -648,20 +815,23 @@ struct ViewfinderView: View {
 
     private var statusIndicatorColor: Color {
         switch cameraEngine.sessionState {
-        case .running: .green
-        case .configuring: .orange
-        case .interrupted: .yellow
+        case .running: theme.positiveTint
+        case .configuring: theme.warningTint
+        case .interrupted: theme.warningTint
         case .failed: .red
         case .idle, .simulatorUnavailable: .gray
         }
     }
 
     private var thermalTint: Color {
+        if theme.isRedNightMode {
+            return thermalMonitor.level == .nominal ? theme.secondaryText : theme.primaryText
+        }
         switch thermalMonitor.level {
-        case .nominal: .white.opacity(0.85)
-        case .fair: .yellow
-        case .serious: .orange
-        case .critical: .red
+        case .nominal: return .white.opacity(0.85)
+        case .fair: return .yellow
+        case .serious: return .orange
+        case .critical: return .red
         }
     }
 }

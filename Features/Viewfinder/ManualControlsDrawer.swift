@@ -12,11 +12,11 @@ enum ManualDialTab: String, CaseIterable, Identifiable {
 
 struct ManualControlsDrawer: View {
     let cameraEngine: CameraEngine
+    let theme: NocturneTheme
     @State private var selectedTab: ManualDialTab = .iso
 
     var body: some View {
         VStack(spacing: 12) {
-            // Tab strip + Reset All button
             HStack(spacing: 6) {
                 ForEach(ManualDialTab.allCases) { tab in
                     tabButton(tab)
@@ -29,23 +29,22 @@ struct ManualControlsDrawer: View {
                 } label: {
                     Text("AUTO")
                         .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(theme.primaryText.opacity(0.85))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
-                        .background(.white.opacity(0.12), in: Capsule())
+                        .background(theme.primaryText.opacity(0.12), in: Capsule())
                 }
                 .accessibilityLabel("Reset all exposure, focus, and white balance controls to Auto")
             }
 
-            // Active parameter controls + haptic dial
             activeParameterEditor
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(theme.hudBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                .strokeBorder(theme.hudBorder, lineWidth: 1)
         )
     }
 
@@ -60,16 +59,16 @@ struct ManualControlsDrawer: View {
             VStack(spacing: 2) {
                 Text(tab.rawValue)
                     .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(isSelected ? Color.black : (isManual ? Color.accentColor : .white.opacity(0.75)))
+                    .foregroundStyle(isSelected ? Color.black : (isManual ? theme.accent : theme.secondaryText))
                 Text(shortValue(for: tab))
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(isSelected ? Color.black.opacity(0.85) : .white.opacity(0.9))
+                    .foregroundStyle(isSelected ? Color.black.opacity(0.85) : theme.primaryText)
                     .lineLimit(1)
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(
-                isSelected ? Color.accentColor : Color.white.opacity(0.08),
+                isSelected ? theme.accent : theme.primaryText.opacity(0.08),
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
         }
@@ -100,6 +99,7 @@ struct ManualControlsDrawer: View {
                 ProControlDial(
                     normalizedValue: ExposureFormatter.normalizedLog(value: currentISO, min: minISO, max: maxISO),
                     tickCount: 52,
+                    accentColor: theme.accent,
                     accessibilityTitle: "ISO Dial",
                     accessibilityValueText: "ISO \(ExposureFormatter.formatISO(Float(currentISO)))"
                 ) { norm in
@@ -127,6 +127,7 @@ struct ManualControlsDrawer: View {
                 ProControlDial(
                     normalizedValue: ExposureFormatter.normalizedLog(value: currentS, min: minS, max: maxS),
                     tickCount: 60,
+                    accentColor: theme.accent,
                     accessibilityTitle: "Shutter Speed Dial",
                     accessibilityValueText: ExposureFormatter.formatShutter(currentS)
                 ) { norm in
@@ -145,10 +146,10 @@ struct ManualControlsDrawer: View {
                 HStack(spacing: 8) {
                     Text("Focus")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(theme.secondaryText)
                     Text(ExposureFormatter.formatFocus(currentPos, isInfinityLocked: isInfinity))
                         .font(.caption.monospaced().weight(.bold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(theme.accent)
                     Spacer()
 
                     Button {
@@ -156,11 +157,11 @@ struct ManualControlsDrawer: View {
                     } label: {
                         Text("∞ INF LOCK")
                             .font(.caption2.monospaced().weight(.bold))
-                            .foregroundStyle(isInfinity ? .black : Color.accentColor)
+                            .foregroundStyle(isInfinity ? .black : theme.accent)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(
-                                isInfinity ? Color.accentColor : Color.accentColor.opacity(0.18),
+                                isInfinity ? theme.accent : theme.accent.opacity(0.18),
                                 in: Capsule()
                             )
                     }
@@ -174,6 +175,7 @@ struct ManualControlsDrawer: View {
                 ProControlDial(
                     normalizedValue: Double(currentPos),
                     tickCount: 50,
+                    accentColor: theme.accent,
                     accessibilityTitle: "Manual Focus Dial",
                     accessibilityValueText: ExposureFormatter.formatFocus(currentPos, isInfinityLocked: isInfinity)
                 ) { norm in
@@ -206,6 +208,7 @@ struct ManualControlsDrawer: View {
                         / (WhiteBalanceMath.maxKelvin - WhiteBalanceMath.minKelvin)
                     ),
                     tickCount: 56,
+                    accentColor: theme.accent,
                     accessibilityTitle: "White Balance Kelvin Dial",
                     accessibilityValueText: ExposureFormatter.formatKelvin(kelvin)
                 ) { norm in
@@ -217,7 +220,7 @@ struct ManualControlsDrawer: View {
                 HStack(spacing: 8) {
                     Text("TINT")
                         .font(.caption2.monospaced())
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(theme.secondaryText)
                     Slider(
                         value: Binding(
                             get: { Double(tint) },
@@ -225,10 +228,10 @@ struct ManualControlsDrawer: View {
                         ),
                         in: Double(WhiteBalanceMath.minTint)...Double(WhiteBalanceMath.maxTint)
                     )
-                    .tint(Color.accentColor)
+                    .tint(theme.accent)
                     Text(String(format: "%+.0f", tint))
                         .font(.caption2.monospaced())
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(theme.primaryText)
                         .frame(width: 34, alignment: .trailing)
                 }
             }
@@ -243,25 +246,26 @@ struct ManualControlsDrawer: View {
                 HStack {
                     Text("Exposure Compensation")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(theme.secondaryText)
                     Spacer()
                     Text(ExposureFormatter.formatEV(Float(currentEV)))
                         .font(.caption.monospaced().weight(.bold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(theme.accent)
                     Button("0 EV") {
                         HapticsEngine.shared.buttonTap()
                         cameraEngine.setExposureBias(0)
                     }
                     .font(.caption2.monospaced().weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(theme.primaryText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(.white.opacity(0.12), in: Capsule())
+                    .background(theme.primaryText.opacity(0.12), in: Capsule())
                 }
 
                 ProControlDial(
                     normalizedValue: (currentEV - minEV) / span,
                     tickCount: 48,
+                    accentColor: theme.accent,
                     accessibilityTitle: "Exposure Compensation Dial",
                     accessibilityValueText: ExposureFormatter.formatEV(Float(currentEV))
                 ) { norm in
@@ -281,11 +285,11 @@ struct ManualControlsDrawer: View {
         HStack {
             Text(title)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(theme.secondaryText)
             Spacer()
             Text(value)
                 .font(.caption.monospaced().weight(.bold))
-                .foregroundStyle(isManual ? Color.accentColor : .white)
+                .foregroundStyle(isManual ? theme.accent : theme.primaryText)
             autoManualToggle(isManual: isManual, action: onToggleAuto)
         }
     }
@@ -297,10 +301,10 @@ struct ManualControlsDrawer: View {
         } label: {
             Text(isManual ? "M" : "A")
                 .font(.caption2.monospaced().weight(.bold))
-                .foregroundStyle(isManual ? .black : .white)
+                .foregroundStyle(isManual ? .black : theme.primaryText)
                 .frame(width: 24, height: 22)
                 .background(
-                    isManual ? Color.accentColor : Color.white.opacity(0.18),
+                    isManual ? theme.accent : theme.primaryText.opacity(0.18),
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
         }

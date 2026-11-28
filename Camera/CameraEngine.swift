@@ -91,6 +91,65 @@ private final class PhotoCaptureDelegateBridge: NSObject, AVCapturePhotoCaptureD
     }
 }
 
+// MARK: - Live Video Data Output Delegate (Histogram, Focus Peaking, Zebras, Loupe)
+
+private final class VideoFrameAnalysisBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let processor = ViewfinderAidsProcessor()
+    private let stateLock = NSLock()
+    private var config = ViewfinderAidsConfig()
+    private var loupeCenter = CGPoint(x: 0.5, y: 0.5)
+    private var lastAnalyzedTime: CFAbsoluteTime = 0
+    private var isBusy = false
+    private let onSnapshot: @Sendable (ViewfinderAnalysisSnapshot) -> Void
+
+    init(onSnapshot: @escaping @Sendable (ViewfinderAnalysisSnapshot) -> Void) {
+        self.onSnapshot = onSnapshot
+    }
+
+    func update(config: ViewfinderAidsConfig, loupeCenter: CGPoint) {
+        stateLock.lock()
+        self.config = config
+        self.loupeCenter = loupeCenter
+        stateLock.unlock()
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        let now = CFAbsoluteTimeGetCurrent()
+        stateLock.lock()
+        let activeConfig = config
+        let center = loupeCenter
+        let needsWork = activeConfig.showHistogram
+            || activeConfig.focusPeakingEnabled
+            || activeConfig.zebrasEnabled
+            || activeConfig.focusLoupeEnabled
+        if !needsWork || isBusy || (now - lastAnalyzedTime) < 0.085 {
+            stateLock.unlock()
+            return
+        }
+        isBusy = true
+        lastAnalyzedTime = now
+        stateLock.unlock()
+
+        defer {
+            stateLock.lock()
+            isBusy = false
+            stateLock.unlock()
+        }
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let snapshot = processor.analyze(
+            pixelBuffer: pixelBuffer,
+            config: activeConfig,
+            loupeCenterNormalized: center
+        )
+        onSnapshot(snapshot)
+    }
+}
+
 // MARK: - Serialized AVFoundation Controller
 
 private final class CaptureSessionController: @unchecked Sendable {
@@ -100,14 +159,36 @@ private final class CaptureSessionController: @unchecked Sendable {
         label: "com.nocturne.camera.session",
         qos: .userInitiated
     )
+    private let videoAnalysisQueue = DispatchQueue(
+        label: "com.nocturne.camera.videoAnalysis",
+        qos: .utility
+    )
     private let delegateLock = NSLock()
     private var inFlightDelegates: [Int64: PhotoCaptureDelegateBridge] = [:]
+    private let videoBridge: VideoFrameAnalysisBridge
 
     private var isConfigured = false
     private var currentDevice: AVCaptureDevice?
     private var photoOutput: AVCapturePhotoOutput?
+    private var videoDataOutput: AVCaptureVideoDataOutput?
     private var discoveredDevices: [String: AVCaptureDevice] = [:]
     private var activeDescriptor: CameraLensDescriptor?
+
+    init(onAnalysisSnapshot: @escaping @Sendable (ViewfinderAnalysisSnapshot) -> Void) {
+        self.videoBridge = VideoFrameAnalysisBridge(onSnapshot: onAnalysisSnapshot)
+    }
+
+    func updateAidsConfig(_ config: ViewfinderAidsConfig, loupeCenter: CGPoint) {
+        videoBridge.update(config: config, loupeCenter: loupeCenter)
+    }
+
+    func updateVideoRotationAngle(_ angle: CGFloat) {
+        sessionQueue.async { [weak self] in
+            guard let connection = self?.videoDataOutput?.connection(with: .video),
+                  connection.isVideoRotationAngleSupported(angle) else { return }
+            connection.videoRotationAngle = angle
+        }
+    }
 
     struct SessionSetupResult: Sendable {
         let activeLens: CameraLensDescriptor
@@ -384,6 +465,23 @@ private final class CaptureSessionController: @unchecked Sendable {
             output.isAppleProRAWEnabled = true
         }
         output.maxPhotoQualityPrioritization = .quality
+
+        let videoOutput = AVCaptureVideoDataOutput()
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(videoBridge, queue: videoAnalysisQueue)
+        if session.canAddOutput(videoOutput) {
+            session.addOutput(videoOutput)
+            if let videoConn = videoOutput.connection(with: .video),
+               videoConn.isVideoRotationAngleSupported(90) {
+                videoConn.videoRotationAngle = 90
+            }
+            self.videoDataOutput = videoOutput
+        } else {
+            self.videoDataOutput = nil
+        }
 
         self.currentDevice = targetDevice
         self.photoOutput = output
@@ -679,9 +777,29 @@ final class CameraEngine {
     private(set) var focusReticlePoint: CGPoint?
     private(set) var isFocusReticleLocked: Bool = false
 
+    var aidsConfig = ViewfinderAidsConfig() {
+        didSet {
+            syncAidsToController()
+            if !aidsConfig.focusPeakingEnabled && !aidsConfig.zebrasEnabled {
+                aidsOverlayImage = nil
+            }
+            if !aidsConfig.focusLoupeEnabled {
+                focusLoupeImage = nil
+            }
+        }
+    }
+    var loupeCenterNormalized: CGPoint = CGPoint(x: 0.5, y: 0.5) {
+        didSet {
+            syncAidsToController()
+        }
+    }
+    private(set) var liveHistogram: HistogramSnapshot = .empty
+    private(set) var aidsOverlayImage: CGImage?
+    private(set) var focusLoupeImage: CGImage?
+
     let volumeShutterMonitor = VolumeShutterMonitor()
 
-    private let controller = CaptureSessionController()
+    private var controller: CaptureSessionController!
     private let photoSaver = PhotoLibrarySaver()
     private let notificationBag = NotificationBag()
     private var telemetryTask: Task<Void, Never>?
@@ -697,7 +815,34 @@ final class CameraEngine {
         self.authorizationState = CameraAuthorizationState(
             avStatus: AVCaptureDevice.authorizationStatus(for: .video)
         )
+        self.controller = CaptureSessionController { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let hist = snapshot.histogram {
+                    self.liveHistogram = hist
+                }
+                if self.aidsConfig.focusPeakingEnabled || self.aidsConfig.zebrasEnabled {
+                    self.aidsOverlayImage = snapshot.aidsOverlayImage
+                } else {
+                    self.aidsOverlayImage = nil
+                }
+                if self.aidsConfig.focusLoupeEnabled {
+                    self.focusLoupeImage = snapshot.focusLoupeImage
+                } else {
+                    self.focusLoupeImage = nil
+                }
+            }
+        }
+        syncAidsToController()
         registerSessionObservers()
+    }
+
+    func updateVideoRotationAngle(_ angle: CGFloat) {
+        controller.updateVideoRotationAngle(angle)
+    }
+
+    private func syncAidsToController() {
+        controller?.updateAidsConfig(aidsConfig, loupeCenter: loupeCenterNormalized)
     }
 
     // MARK: - Lifecycle
@@ -925,6 +1070,10 @@ final class CameraEngine {
         }
         focusReticlePoint = viewPoint
         isFocusReticleLocked = lockAEAF
+        loupeCenterNormalized = CGPoint(
+            x: max(0.15, min(0.85, devicePoint.y)),
+            y: max(0.15, min(0.85, devicePoint.x))
+        )
 
         reticleHideTask?.cancel()
         if !lockAEAF {
