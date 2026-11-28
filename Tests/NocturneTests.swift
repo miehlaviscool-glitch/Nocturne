@@ -338,4 +338,76 @@ final class NocturneTests: XCTestCase {
         let comet = StackingMath.cometTrailAccumulate([0.9, 0.05, 0.05, 0.05], decay: 0.9)
         XCTAssertEqual(comet, 0.9 * 0.9 * 0.9 * 0.9, accuracy: 1e-6)
     }
+
+    // MARK: - Milestone 5: All 16 Sky/Astro Presets, Custom Persistence & Transient Detectors
+
+    func testAll16BuiltInSkyAstroPresetsExistAndRoundTripJSON() throws {
+        let requiredIDs: Set<String> = [
+            "moon", "stars-astro", "milky-way", "star-trails",
+            "sky-clouds", "golden-hour", "blue-hour", "night-city",
+            "aurora", "lightning", "fireworks", "light-trails",
+            "silky-water", "meteor-shower", "eclipse", "iss-satellite"
+        ]
+        let builtInIDs = Set(PresetCatalog.allBuiltIn.map(\.id))
+        XCTAssertTrue(requiredIDs.isSubset(of: builtInIDs))
+
+        // Verify full catalog JSON round-trip
+        let data = try JSONEncoder().encode(PresetCatalog.allBuiltIn)
+        let decoded = try JSONDecoder().decode([CapturePreset].self, from: data)
+        XCTAssertEqual(decoded, PresetCatalog.allBuiltIn)
+
+        // Spot-check key domain behaviors
+        XCTAssertTrue(PresetCatalog.eclipse.requiresSafetyWarning)
+        XCTAssertEqual(PresetCatalog.eclipse.stacking.hdrBracketEVs.count, 5)
+        XCTAssertEqual(PresetCatalog.moon.lensPreference, .maxTelephoto)
+        XCTAssertNotNil(PresetCatalog.moon.stacking.luckyImagingKeepFraction)
+        XCTAssertEqual(PresetCatalog.starsAstro.stacking.alignment, .starCentroid)
+        XCTAssertTrue(PresetCatalog.starsAstro.stacking.useDarkFrameSubtraction)
+        XCTAssertTrue(PresetCatalog.starTrails.stacking.exportTimelapseVideo)
+        XCTAssertEqual(PresetCatalog.lightning.specialBehavior, .lightningAutoTrigger)
+        XCTAssertEqual(PresetCatalog.silkyWater.makeStackingJobConfig(ndStops: .nd64).targetFrames, 60)
+    }
+
+    @MainActor
+    func testCustomPresetStorePersistence() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nocturne-tests-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = tempDir.appendingPathComponent("presets.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PresetStore(storageURL: fileURL)
+        let custom = store.duplicateAndCustomize(from: PresetCatalog.milkyWay, newName: "Desert Core")
+        XCTAssertFalse(custom.isBuiltIn)
+        XCTAssertEqual(store.customPresets.count, 1)
+
+        let reloaded = PresetStore(storageURL: fileURL)
+        XCTAssertEqual(reloaded.customPresets.count, 1)
+        XCTAssertEqual(reloaded.customPresets.first?.name, "Desert Core")
+
+        reloaded.deleteCustomPreset(id: custom.id)
+        XCTAssertTrue(reloaded.customPresets.isEmpty)
+    }
+
+    func testLightningAndMeteorTransientDetectors() {
+        var lightning = TransientEventDetector(gridWidth: 8, gridHeight: 8)
+        let darkSky = [Float](repeating: 0.04, count: 64)
+        let boltSky = [Float](repeating: 0.55, count: 64)
+
+        XCTAssertFalse(lightning.evaluateLightning(lumaGrid: darkSky).triggered)
+        XCTAssertFalse(lightning.evaluateLightning(lumaGrid: darkSky).triggered)
+        XCTAssertTrue(lightning.evaluateLightning(lumaGrid: boltSky).triggered)
+
+        var meteor = TransientEventDetector(gridWidth: 8, gridHeight: 8)
+        var streakSky = darkSky
+        streakSky[10] = 0.85
+        streakSky[19] = 0.82
+        streakSky[28] = 0.78
+
+        XCTAssertFalse(meteor.evaluateMeteorStreak(lumaGrid: darkSky).triggered)
+        XCTAssertTrue(meteor.evaluateMeteorStreak(lumaGrid: streakSky).triggered)
+
+        // Whole-frame flash should NOT trigger localized meteor detector
+        XCTAssertFalse(meteor.evaluateMeteorStreak(lumaGrid: darkSky).triggered)
+        XCTAssertFalse(meteor.evaluateMeteorStreak(lumaGrid: boltSky).triggered)
+    }
 }

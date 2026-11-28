@@ -8,12 +8,18 @@ struct ViewfinderView: View {
     let locationManager: LocationTagManager
     let motionMonitor: MotionStabilityMonitor
     let theme: NocturneTheme
+    let presetStore: PresetStore
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
-    @State private var showManualDrawer = true
+    @State private var showManualDrawer = false
     @State private var showTimerSheet = false
+    @State private var editingPreset: CapturePreset?
+    @State private var showEclipseSafetyWarning = false
+    @State private var eclipseSafetyAcknowledged = false
+    @State private var selectedNDStops: SimulatedNDStops = .nd16
+    @State private var starTrailsCometMode: Bool = false
     @State private var currentRotationAngle: CGFloat = 90
 
     var body: some View {
@@ -49,11 +55,31 @@ struct ViewfinderView: View {
                 DigitalHorizonLevelOverlay(monitor: motionMonitor, theme: theme)
             }
 
+            // ISS / Satellite Pass Guidance Overlay
+            if presetStore.selectedPreset.specialBehavior == .issGuidance {
+                ISSGuidanceOverlay(theme: theme)
+            }
+
             focusReticleOverlay
                 .ignoresSafeArea()
 
             if let countdown = cameraEngine.countdownRemaining {
                 countdownOverlay(seconds: countdown)
+            }
+
+            if showEclipseSafetyWarning {
+                EclipseSafetyWarningModal(
+                    theme: theme,
+                    onAcknowledge: {
+                        eclipseSafetyAcknowledged = true
+                        showEclipseSafetyWarning = false
+                    },
+                    onCancel: {
+                        showEclipseSafetyWarning = false
+                        selectAndApplyPreset(PresetCatalog.standardPro)
+                    }
+                )
+                .zIndex(30)
             }
 
             if cameraEngine.stackingProgress.isActive {
@@ -100,12 +126,41 @@ struct ViewfinderView: View {
                     toastPill(toast)
                 }
 
+                if presetStore.selectedPreset.id != PresetCatalog.standardPro.id {
+                    PresetContextBar(
+                        preset: presetStore.selectedPreset,
+                        tripodState: motionMonitor.tripodState,
+                        cameraEngine: cameraEngine,
+                        theme: theme,
+                        selectedNDStops: $selectedNDStops,
+                        starTrailsCometMode: $starTrailsCometMode,
+                        onOpenEditor: {
+                            editingPreset = presetStore.selectedPreset
+                        },
+                        onApplyOptionsChanged: {
+                            selectAndApplyPreset(presetStore.selectedPreset)
+                        }
+                    )
+                }
+
                 lensSelectorBar
 
                 if showManualDrawer {
                     ManualControlsDrawer(cameraEngine: cameraEngine, theme: theme)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+
+                PresetCarouselView(
+                    presets: presetStore.allPresets,
+                    selectedID: presetStore.selectedPresetID,
+                    theme: theme,
+                    onSelect: { preset in
+                        selectAndApplyPreset(preset)
+                    },
+                    onCustomize: { preset in
+                        editingPreset = preset
+                    }
+                )
 
                 shutterControlBar
             }
@@ -118,6 +173,11 @@ struct ViewfinderView: View {
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(item: $editingPreset) { preset in
+            PresetEditorSheet(basePreset: preset, presetStore: presetStore) { saved in
+                selectAndApplyPreset(saved)
+            }
+        }
         .task {
             locationManager.requestWhenInUseAuthorization()
             deviceStatus.refreshStorage()
@@ -126,7 +186,8 @@ struct ViewfinderView: View {
                 cameraEngine.triggerShutter(
                     location: locationManager.latestLocation,
                     rotationAngle: currentRotationAngle,
-                    thermalLevel: thermalMonitor.level
+                    thermalLevel: thermalMonitor.level,
+                    presetName: presetStore.selectedPreset.name
                 )
             }
             await cameraEngine.start()
@@ -560,7 +621,8 @@ struct ViewfinderView: View {
                 cameraEngine.triggerShutter(
                     location: locationManager.latestLocation,
                     rotationAngle: currentRotationAngle,
-                    thermalLevel: thermalMonitor.level
+                    thermalLevel: thermalMonitor.level,
+                    presetName: presetStore.selectedPreset.name
                 )
             } label: {
                 ZStack {
@@ -568,7 +630,7 @@ struct ViewfinderView: View {
                         .strokeBorder(theme.primaryText, lineWidth: 3.5)
                         .frame(width: 74, height: 74)
 
-                    if cameraEngine.isIntervalometerRunning || cameraEngine.countdownRemaining != nil {
+                    if cameraEngine.isIntervalometerRunning || cameraEngine.countdownRemaining != nil || cameraEngine.isLightningArmed {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.red)
                             .frame(width: 28, height: 28)
@@ -834,6 +896,20 @@ struct ViewfinderView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(.red.opacity(0.5), lineWidth: 1)
         )
+    }
+
+    private func selectAndApplyPreset(_ preset: CapturePreset) {
+        presetStore.select(preset)
+        if preset.requiresSafetyWarning && !eclipseSafetyAcknowledged {
+            showEclipseSafetyWarning = true
+        }
+        Task {
+            await cameraEngine.applyPreset(
+                preset,
+                ndStops: selectedNDStops,
+                cometTrailsOverride: preset.specialBehavior == .starTrailsTimelapse ? starTrailsCometMode : nil
+            )
+        }
     }
 
     private var stackModeQuickLabel: String {

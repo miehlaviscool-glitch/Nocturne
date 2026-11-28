@@ -92,19 +92,28 @@ private final class PhotoCaptureDelegateBridge: NSObject, AVCapturePhotoCaptureD
     }
 }
 
-// MARK: - Live Video Data Output Delegate (Histogram, Focus Peaking, Zebras, Loupe)
+// MARK: - Live Video Data Output Delegate (Histogram, Focus Peaking, Zebras, Loupe, Lightning)
 
 private final class VideoFrameAnalysisBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let processor = ViewfinderAidsProcessor()
     private let stateLock = NSLock()
     private var config = ViewfinderAidsConfig()
     private var loupeCenter = CGPoint(x: 0.5, y: 0.5)
+    private var lightningArmed = false
+    private var lightningThreshold: Double = 0.08
+    private var lastLightningFireTime: CFAbsoluteTime = 0
+    private var lightningDetector = TransientEventDetector(gridWidth: 24, gridHeight: 24)
     private var lastAnalyzedTime: CFAbsoluteTime = 0
     private var isBusy = false
     private let onSnapshot: @Sendable (ViewfinderAnalysisSnapshot) -> Void
+    private let onLightningEvent: @Sendable (TransientDetectionReading) -> Void
 
-    init(onSnapshot: @escaping @Sendable (ViewfinderAnalysisSnapshot) -> Void) {
+    init(
+        onSnapshot: @escaping @Sendable (ViewfinderAnalysisSnapshot) -> Void,
+        onLightningEvent: @escaping @Sendable (TransientDetectionReading) -> Void
+    ) {
         self.onSnapshot = onSnapshot
+        self.onLightningEvent = onLightningEvent
     }
 
     func update(config: ViewfinderAidsConfig, loupeCenter: CGPoint) {
@@ -114,40 +123,78 @@ private final class VideoFrameAnalysisBridge: NSObject, AVCaptureVideoDataOutput
         stateLock.unlock()
     }
 
+    func setLightningArmed(_ armed: Bool, threshold: Double) {
+        stateLock.lock()
+        self.lightningArmed = armed
+        self.lightningThreshold = threshold
+        if !armed {
+            self.lightningDetector.reset()
+        }
+        stateLock.unlock()
+    }
+
     func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = CFAbsoluteTimeGetCurrent()
+
         stateLock.lock()
         let activeConfig = config
         let center = loupeCenter
-        let needsWork = activeConfig.showHistogram
+        let isArmed = lightningArmed
+        let threshold = lightningThreshold
+        let needsAids = activeConfig.showHistogram
             || activeConfig.focusPeakingEnabled
             || activeConfig.zebrasEnabled
             || activeConfig.focusLoupeEnabled
-        if !needsWork || isBusy || (now - lastAnalyzedTime) < 0.085 {
-            stateLock.unlock()
-            return
+        let runAids = needsAids && !isBusy && (now - lastAnalyzedTime) >= 0.085
+        if runAids {
+            isBusy = true
+            lastAnalyzedTime = now
         }
-        isBusy = true
-        lastAnalyzedTime = now
         stateLock.unlock()
 
-        defer {
+        // Fast continuous frame-differencing when Lightning Auto-Trigger is armed (~30 Hz)
+        if isArmed {
+            let grid = TransientEventDetector.sampleLumaGrid(from: pixelBuffer, gridWidth: 24, gridHeight: 24)
             stateLock.lock()
-            isBusy = false
+            let reading = lightningDetector.evaluateLightning(
+                lumaGrid: grid,
+                globalDeltaThreshold: threshold,
+                localSpikeThreshold: Float(max(0.18, threshold * 3.0)),
+                minSpikeCells: 4
+            )
+            let canFire = reading.triggered && (now - lastLightningFireTime) >= 1.2
+            if canFire {
+                lastLightningFireTime = now
+            }
             stateLock.unlock()
+
+            let publishedReading = TransientDetectionReading(
+                meanLuma: reading.meanLuma,
+                deltaLuma: reading.deltaLuma,
+                peakSpikePixels: reading.peakSpikePixels,
+                triggered: canFire
+            )
+            onLightningEvent(publishedReading)
         }
 
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let snapshot = processor.analyze(
-            pixelBuffer: pixelBuffer,
-            config: activeConfig,
-            loupeCenterNormalized: center
-        )
-        onSnapshot(snapshot)
+        if runAids {
+            defer {
+                stateLock.lock()
+                isBusy = false
+                stateLock.unlock()
+            }
+            let snapshot = processor.analyze(
+                pixelBuffer: pixelBuffer,
+                config: activeConfig,
+                loupeCenterNormalized: center
+            )
+            onSnapshot(snapshot)
+        }
     }
 }
 
@@ -175,12 +222,22 @@ private final class CaptureSessionController: @unchecked Sendable {
     private var discoveredDevices: [String: AVCaptureDevice] = [:]
     private var activeDescriptor: CameraLensDescriptor?
 
-    init(onAnalysisSnapshot: @escaping @Sendable (ViewfinderAnalysisSnapshot) -> Void) {
-        self.videoBridge = VideoFrameAnalysisBridge(onSnapshot: onAnalysisSnapshot)
+    init(
+        onAnalysisSnapshot: @escaping @Sendable (ViewfinderAnalysisSnapshot) -> Void,
+        onLightningEvent: @escaping @Sendable (TransientDetectionReading) -> Void
+    ) {
+        self.videoBridge = VideoFrameAnalysisBridge(
+            onSnapshot: onAnalysisSnapshot,
+            onLightningEvent: onLightningEvent
+        )
     }
 
     func updateAidsConfig(_ config: ViewfinderAidsConfig, loupeCenter: CGPoint) {
         videoBridge.update(config: config, loupeCenter: loupeCenter)
+    }
+
+    func setLightningArmed(_ armed: Bool, threshold: Double) {
+        videoBridge.setLightningArmed(armed, threshold: threshold)
     }
 
     func updateVideoRotationAngle(_ angle: CGFloat) {
@@ -800,6 +857,22 @@ final class CameraEngine {
 
     var stackingConfig = StackingJobConfig(mode: .singleFrame, targetFrames: 1, alignment: .none)
     private(set) var stackingProgress = StackingProgressState()
+    var exportStarTrailsTimelapse: Bool = false
+    var activeSpecialBehavior: SpecialCaptureBehavior = .none
+
+    // Lightning auto-trigger state
+    private(set) var isLightningArmed: Bool = false
+    private(set) var lightningTriggerCount: Int = 0
+    private(set) var lightningDeltaLevel: Double = 0
+    var lightningThreshold: Double = 0.08 {
+        didSet {
+            if isLightningArmed {
+                controller?.setLightningArmed(true, threshold: lightningThreshold)
+            }
+        }
+    }
+    var latestRotationAngle: CGFloat = 90
+    var latestLocationForAutoTriggers: GeoCoordinateSnapshot?
 
     let volumeShutterMonitor = VolumeShutterMonitor()
 
@@ -822,24 +895,40 @@ final class CameraEngine {
         self.authorizationState = CameraAuthorizationState(
             avStatus: AVCaptureDevice.authorizationStatus(for: .video)
         )
-        self.controller = CaptureSessionController { [weak self] snapshot in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let hist = snapshot.histogram {
-                    self.liveHistogram = hist
+        self.controller = CaptureSessionController(
+            onAnalysisSnapshot: { [weak self] snapshot in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let hist = snapshot.histogram {
+                        self.liveHistogram = hist
+                    }
+                    if self.aidsConfig.focusPeakingEnabled || self.aidsConfig.zebrasEnabled {
+                        self.aidsOverlayImage = snapshot.aidsOverlayImage
+                    } else {
+                        self.aidsOverlayImage = nil
+                    }
+                    if self.aidsConfig.focusLoupeEnabled {
+                        self.focusLoupeImage = snapshot.focusLoupeImage
+                    } else {
+                        self.focusLoupeImage = nil
+                    }
                 }
-                if self.aidsConfig.focusPeakingEnabled || self.aidsConfig.zebrasEnabled {
-                    self.aidsOverlayImage = snapshot.aidsOverlayImage
-                } else {
-                    self.aidsOverlayImage = nil
-                }
-                if self.aidsConfig.focusLoupeEnabled {
-                    self.focusLoupeImage = snapshot.focusLoupeImage
-                } else {
-                    self.focusLoupeImage = nil
+            },
+            onLightningEvent: { [weak self] reading in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isLightningArmed else { return }
+                    self.lightningDeltaLevel = reading.deltaLuma
+                    if reading.triggered && !self.isCapturing {
+                        self.lightningTriggerCount += 1
+                        HapticsEngine.shared.shutterPress()
+                        await self.performSingleCapture(
+                            location: self.latestLocationForAutoTriggers,
+                            rotationAngle: self.latestRotationAngle
+                        )
+                    }
                 }
             }
-        }
+        )
         syncAidsToController()
         registerSessionObservers()
     }
@@ -910,6 +999,7 @@ final class CameraEngine {
     }
 
     func handleSceneDidEnterBackground() async {
+        disarmLightning()
         cancelScheduledCapture()
         cancelStacking()
         stopTelemetryLoop()
@@ -1115,13 +1205,138 @@ final class CameraEngine {
         }
     }
 
+    // MARK: - Preset Application & Lightning Auto-Trigger
+
+    func applyPreset(
+        _ preset: CapturePreset,
+        ndStops: SimulatedNDStops = .nd16,
+        cometTrailsOverride: Bool? = nil,
+        quality: StackingQualityPreference = .balanced
+    ) async {
+        disarmLightning()
+        activeSpecialBehavior = preset.specialBehavior
+        exportStarTrailsTimelapse = preset.stacking.exportTimelapseVideo
+
+        // 1. Switch to the preset's preferred physical lens when available
+        if let targetLens = resolvePreferredLens(preset.lensPreference), targetLens.id != activeLens?.id {
+            await selectLens(targetLens)
+        }
+
+        // 2. Apply exposure, focus, and white balance settings
+        if preset.exposure.isoMode == "manual", let targetISO = preset.exposure.targetISO {
+            controls.isoMode = .manual
+            controls.manualISO = targetISO
+        } else {
+            controls.isoMode = .auto
+        }
+
+        if preset.exposure.shutterMode == "manual" {
+            controls.shutterMode = .manual
+            if preset.exposure.preferMaxHardwareShutter, let maxS = activeLens?.maxExposureSeconds {
+                controls.manualShutterSeconds = maxS
+            } else if let targetS = preset.exposure.targetShutterSeconds {
+                controls.manualShutterSeconds = targetS
+            }
+        } else {
+            controls.shutterMode = .auto
+        }
+
+        controls.exposureBiasEV = preset.exposure.exposureBiasEV
+
+        if let kelvin = preset.exposure.whiteBalanceKelvin {
+            controls.whiteBalanceMode = .manual
+            controls.whiteBalanceKelvin = WhiteBalanceMath.clampKelvin(Float(kelvin))
+            controls.whiteBalanceTint = WhiteBalanceMath.clampTint(preset.exposure.whiteBalanceTint)
+        } else {
+            controls.whiteBalanceMode = .auto
+        }
+
+        switch preset.focus {
+        case .auto:
+            controls.focusMode = .auto
+        case .infinityLock:
+            controls.focusMode = .infinityLock
+            controls.manualLensPosition = 1.0
+        case .manual(let pos):
+            controls.focusMode = .manual
+            controls.manualLensPosition = max(0, min(1, pos))
+        }
+
+        syncManualBoundsToActiveLens()
+
+        let requestedFormat = preset.format.outputFormat
+        if let lens = activeLens, lens.availableFormats.contains(requestedFormat) {
+            selectedFormat = requestedFormat
+        }
+
+        stackingConfig = preset.makeStackingJobConfig(
+            quality: quality,
+            ndStops: ndStops,
+            cometTrailsOverride: cometTrailsOverride
+        )
+
+        pushControlsToHardware()
+        showToast("Preset: \(preset.name)")
+    }
+
+    func toggleLightningArmed() {
+        if isLightningArmed {
+            disarmLightning()
+            showToast("Lightning trigger disarmed")
+        } else {
+            #if targetEnvironment(simulator)
+            showToast("Lightning frame differencing requires physical camera hardware.")
+            return
+            #else
+            isLightningArmed = true
+            lightningTriggerCount = 0
+            lightningDeltaLevel = 0
+            controller.setLightningArmed(true, threshold: lightningThreshold)
+            HapticsEngine.shared.buttonTap()
+            showToast("Lightning trigger ARMED — watching sky")
+            #endif
+        }
+    }
+
+    func disarmLightning() {
+        guard isLightningArmed else { return }
+        isLightningArmed = false
+        lightningDeltaLevel = 0
+        controller?.setLightningArmed(false, threshold: lightningThreshold)
+    }
+
+    private func resolvePreferredLens(_ preference: LensPreference) -> CameraLensDescriptor? {
+        let physical = availableLenses.filter { !$0.isVirtual }
+        switch preference {
+        case .ultraWide:
+            return physical.first(where: { $0.deviceKind == .ultraWide })
+                ?? physical.first(where: { $0.deviceKind == .wide })
+        case .wide:
+            return physical.first(where: { $0.deviceKind == .wide }) ?? physical.first
+        case .maxTelephoto:
+            return physical.first(where: { $0.deviceKind == .telephoto })
+                ?? physical.first(where: { $0.deviceKind == .wide })
+        case .userSelected:
+            return nil
+        }
+    }
+
     // MARK: - Shutter, Self-Timer, Intervalometer & Computational Stacking
 
     func triggerShutter(
         location: GeoCoordinateSnapshot?,
         rotationAngle: CGFloat,
-        thermalLevel: ThermalLevel = .nominal
+        thermalLevel: ThermalLevel = .nominal,
+        presetName: String? = nil
     ) {
+        latestRotationAngle = rotationAngle
+        latestLocationForAutoTriggers = location
+
+        if activeSpecialBehavior == .lightningAutoTrigger {
+            toggleLightningArmed()
+            return
+        }
+
         if stackingProgress.isActive {
             finishStackEarly()
             return
@@ -1137,7 +1352,7 @@ final class CameraEngine {
         if stackingConfig.mode != .singleFrame {
             startStackingCapture(
                 config: stackingConfig,
-                modeTitle: stackingConfig.mode.rawValue,
+                modeTitle: presetName ?? stackingConfig.mode.displayName,
                 location: location,
                 rotationAngle: rotationAngle,
                 thermalLevel: thermalLevel
@@ -1278,6 +1493,11 @@ final class CameraEngine {
             let startTime = CFAbsoluteTimeGetCurrent()
             let originalBias = controls.exposureBiasEV
             let isHDR = config.mode == .hdrExposureFusion
+            let recordTimelapse = exportStarTrailsTimelapse && (config.mode == .lightenMax || config.mode == .cometTrails)
+            let timelapseExporter: TimelapseVideoExporter? = recordTimelapse ? TimelapseVideoExporter() : nil
+            let detectMeteors = (activeSpecialBehavior == .meteorStreakComposite)
+            var meteorDetector = TransientEventDetector(gridWidth: 24, gridHeight: 24)
+            var meteorFramesFound = 0
 
             for idx in 0..<config.targetFrames {
                 if Task.isCancelled || stopStackEarlyRequested {
@@ -1299,11 +1519,26 @@ final class CameraEngine {
                 )
 
                 guard let cgImage = Self.decodeCGImage(from: payload) else { continue }
-                let shouldPreview = (idx == 0 || idx == config.targetFrames - 1 || idx.isMultiple(of: 2))
+
+                if detectMeteors {
+                    let grid = Self.sampleLumaGrid(from: cgImage, size: 24)
+                    let reading = meteorDetector.evaluateMeteorStreak(lumaGrid: grid)
+                    if reading.triggered {
+                        meteorFramesFound += 1
+                    }
+                }
+
+                let shouldPreview = recordTimelapse || idx == 0 || idx == config.targetFrames - 1 || idx.isMultiple(of: 2)
 
                 let stepResult = await Task.detached(priority: .userInitiated) {
                     stacker.ingestFrame(cgImage, renderPreview: shouldPreview)
                 }.value
+
+                if let exporter = timelapseExporter, let preview = stepResult.preview {
+                    await Task.detached(priority: .utility) {
+                        exporter.append(cgImage: preview)
+                    }.value
+                }
 
                 let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                 let avgPerFrame = elapsed / Double(idx + 1)
@@ -1325,6 +1560,7 @@ final class CameraEngine {
             }
 
             guard !Task.isCancelled else {
+                timelapseExporter?.cancel()
                 stackingProgress = StackingProgressState()
                 return
             }
@@ -1338,9 +1574,20 @@ final class CameraEngine {
             let effectiveLoc = locationTaggingEnabled ? location : nil
             _ = try await photoSaver.saveStackedOutput(output, location: effectiveLoc)
 
+            var exportedVideo = false
+            if let exporter = timelapseExporter {
+                exportedVideo = (await exporter.finishAndSaveToPhotos()) != nil
+            }
+
             HapticsEngine.shared.success()
             stackingProgress = StackingProgressState()
-            showToast("Saved \(output.framesAccepted)-frame 16-bit stack to Photos")
+            if exportedVideo {
+                showToast("Saved \(output.framesAccepted)-frame stack + MP4 timelapse")
+            } else if detectMeteors {
+                showToast("Saved \(output.framesAccepted)-frame meteor stack (\(meteorFramesFound) streak hits)")
+            } else {
+                showToast("Saved \(output.framesAccepted)-frame 16-bit stack to Photos")
+            }
         } catch {
             if !Task.isCancelled {
                 HapticsEngine.shared.warning()
@@ -1356,6 +1603,26 @@ final class CameraEngine {
             return nil
         }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    private static func sampleLumaGrid(from cgImage: CGImage, size: Int) -> [Float] {
+        var bytes = [UInt8](repeating: 0, count: size * size)
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return []
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
+        let inv255: Float = 1.0 / 255.0
+        return bytes.map { Float($0) * inv255 }
     }
 
     func cancelScheduledCapture() {
