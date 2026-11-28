@@ -257,4 +257,85 @@ final class NocturneTests: XCTestCase {
         )
         XCTAssertEqual(analyzer.ingest(bump), .handheld)
     }
+
+    // MARK: - Milestone 4: Star Centroid Alignment, Lucky Imaging & Streaming Stack Math
+
+    func testStarCentroidDetectionAndRigidAlignment() {
+        let width = 128
+        let height = 128
+        let starsTrue: [(Double, Double)] = [
+            (25, 30), (88, 24), (42, 76), (96, 82), (64, 52), (30, 102)
+        ]
+
+        func renderStarfield(_ coords: [(Double, Double)]) -> [Float] {
+            var img = [Float](repeating: 0.02, count: width * height)
+            for (sx, sy) in coords {
+                for y in max(0, Int(sy) - 3)...min(height - 1, Int(sy) + 3) {
+                    for x in max(0, Int(sx) - 3)...min(width - 1, Int(sx) + 3) {
+                        let d2 = (Double(x) - sx) * (Double(x) - sx) + (Double(y) - sy) * (Double(y) - sy)
+                        img[y * width + x] += Float(0.9 * exp(-d2 / 1.4))
+                    }
+                }
+            }
+            return img
+        }
+
+        // Shift moving frame by (-7.5, +5.25) so alignment must recover (+7.5, -5.25)
+        let refImg = renderStarfield(starsTrue)
+        let movImg = renderStarfield(starsTrue.map { ($0.0 - 7.5, $0.1 + 5.25) })
+
+        let refStars = StarCentroidMatcher.detectStars(luma: refImg, width: width, height: height)
+        let movStars = StarCentroidMatcher.detectStars(luma: movImg, width: width, height: height)
+        XCTAssertGreaterThanOrEqual(refStars.count, 5)
+        XCTAssertGreaterThanOrEqual(movStars.count, 5)
+
+        let transform = StarCentroidMatcher.estimateTransform(
+            reference: refStars,
+            moving: movStars,
+            center: CGPoint(x: Double(width) * 0.5, y: Double(height) * 0.5)
+        )
+        XCTAssertGreaterThanOrEqual(transform.inlierCount, 5)
+        XCTAssertEqual(transform.dx, 7.5, accuracy: 0.35)
+        XCTAssertEqual(transform.dy, -5.25, accuracy: 0.35)
+        XCTAssertEqual(transform.rotationRadians, 0.0, accuracy: 0.02)
+    }
+
+    func testLuckyImagingLaplacianSharpnessScoring() {
+        let w = 64
+        let h = 64
+        var sharp = [Float](repeating: 0.0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                sharp[y * w + x] = ((x / 4 + y / 4) % 2 == 0) ? 1.0 : 0.0
+            }
+        }
+
+        // 3x3 box-blurred version of the same scene
+        var blurred = [Float](repeating: 0.0, count: w * h)
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                var s: Float = 0
+                for dy in -1...1 {
+                    for dx in -1...1 {
+                        s += sharp[(y + dy) * w + (x + dx)]
+                    }
+                }
+                blurred[y * w + x] = s / 9.0
+            }
+        }
+
+        let sharpScore = SharpnessScorer.laplacianVariance(luma: sharp, width: w, height: h)
+        let blurScore = SharpnessScorer.laplacianVariance(luma: blurred, width: w, height: h)
+        XCTAssertGreaterThan(sharpScore, blurScore * 5.0)
+    }
+
+    func testStreamingWelfordSigmaClipAndCometDecay() {
+        let samples: [Double] = [0.20, 0.21, 0.19, 0.20, 0.21, 0.95, 0.20, 0.19, 0.20]
+        let streaming = StackingMath.streamingWelfordSigmaClippedMean(samples, sigmaThreshold: 2.5)
+        XCTAssertEqual(streaming, 0.20, accuracy: 0.01)
+
+        // Bright star passed on frame 0 (0.9) and then dark sky (0.05) for 3 frames -> decays smoothly
+        let comet = StackingMath.cometTrailAccumulate([0.9, 0.05, 0.05, 0.05], decay: 0.9)
+        XCTAssertEqual(comet, 0.9 * 0.9 * 0.9 * 0.9, accuracy: 1e-6)
+    }
 }

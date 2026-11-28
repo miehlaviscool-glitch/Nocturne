@@ -56,6 +56,18 @@ struct ViewfinderView: View {
                 countdownOverlay(seconds: countdown)
             }
 
+            if cameraEngine.stackingProgress.isActive {
+                StackingProgressOverlay(
+                    progress: cameraEngine.stackingProgress,
+                    theme: theme,
+                    onConfirmDarkFrame: { cameraEngine.confirmDarkFrameReady() },
+                    onSkipDarkFrame: { cameraEngine.skipDarkFrame() },
+                    onFinishEarly: { cameraEngine.finishStackEarly() },
+                    onCancel: { cameraEngine.cancelStacking() }
+                )
+                .zIndex(20)
+            }
+
             VStack(spacing: 8) {
                 topHUD
                 aidsToolbarRow
@@ -113,7 +125,8 @@ struct ViewfinderView: View {
             cameraEngine.volumeShutterMonitor.onVolumeShutterPressed = {
                 cameraEngine.triggerShutter(
                     location: locationManager.latestLocation,
-                    rotationAngle: currentRotationAngle
+                    rotationAngle: currentRotationAngle,
+                    thermalLevel: thermalMonitor.level
                 )
             }
             await cameraEngine.start()
@@ -306,6 +319,15 @@ struct ViewfinderView: View {
     private var aidsToolbarRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                aidChip(
+                    title: stackModeQuickLabel,
+                    icon: "square.stack.3d.up.fill",
+                    isActive: cameraEngine.stackingConfig.mode != .singleFrame
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    cycleQuickStackMode()
+                }
+
                 aidChip(
                     title: "RED",
                     icon: "eye.fill",
@@ -537,7 +559,8 @@ struct ViewfinderView: View {
             Button {
                 cameraEngine.triggerShutter(
                     location: locationManager.latestLocation,
-                    rotationAngle: currentRotationAngle
+                    rotationAngle: currentRotationAngle,
+                    thermalLevel: thermalMonitor.level
                 )
             } label: {
                 ZStack {
@@ -811,6 +834,53 @@ struct ViewfinderView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(.red.opacity(0.5), lineWidth: 1)
         )
+    }
+
+    private var stackModeQuickLabel: String {
+        switch cameraEngine.stackingConfig.mode {
+        case .singleFrame: "1×"
+        case .mean: "MEAN"
+        case .median: "MED"
+        case .sigmaClippedMean: "ASTRO"
+        case .lightenMax: "TRAIL"
+        case .cometTrails: "COMET"
+        case .hdrExposureFusion: "HDR"
+        }
+    }
+
+    private func cycleQuickStackMode() {
+        switch cameraEngine.stackingConfig.mode {
+        case .singleFrame:
+            cameraEngine.stackingConfig = StackingJobConfig(
+                mode: .sigmaClippedMean,
+                targetFrames: 15,
+                alignment: .starCentroid,
+                useDarkFrame: true,
+                hotPixelRemoval: true
+            )
+        case .sigmaClippedMean:
+            cameraEngine.stackingConfig = StackingJobConfig(
+                mode: .lightenMax,
+                targetFrames: 25,
+                alignment: .none,
+                useDarkFrame: false,
+                hotPixelRemoval: true
+            )
+        case .lightenMax:
+            cameraEngine.stackingConfig = StackingJobConfig(
+                mode: .hdrExposureFusion,
+                targetFrames: 3,
+                alignment: .translational,
+                useDarkFrame: false,
+                hotPixelRemoval: false
+            )
+        default:
+            cameraEngine.stackingConfig = StackingJobConfig(
+                mode: .singleFrame,
+                targetFrames: 1,
+                alignment: .none
+            )
+        }
     }
 
     private var statusIndicatorColor: Color {

@@ -122,6 +122,53 @@ actor PhotoLibrarySaver {
         return idBox.get() ?? UUID().uuidString
     }
 
+    func saveStackedOutput(
+        _ output: StackedOutputPayload,
+        location: GeoCoordinateSnapshot?,
+        captureDate: Date = Date()
+    ) async throws -> String {
+        guard await ensureAddPermission() else {
+            throw PhotoSaveError.permissionDenied
+        }
+
+        let heifWithMeta = Self.injectingMetadata(
+            into: output.heifData,
+            utType: .heic,
+            location: location,
+            captureDate: captureDate
+        ) ?? output.heifData
+
+        let tiffData = output.tiff16BitData
+        let idBox = LockedStringBox()
+
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.creationDate = captureDate
+            if let location {
+                request.location = location.makeCLLocation()
+            }
+
+            let heifOptions = PHAssetResourceCreationOptions()
+            heifOptions.uniformTypeIdentifier = UTType.heic.identifier
+            request.addResource(with: .photo, data: heifWithMeta, options: heifOptions)
+
+            if let tiffData {
+                let tiffRequest = PHAssetCreationRequest.forAsset()
+                tiffRequest.creationDate = captureDate
+                if let location {
+                    tiffRequest.location = location.makeCLLocation()
+                }
+                let tiffOptions = PHAssetResourceCreationOptions()
+                tiffOptions.uniformTypeIdentifier = UTType.tiff.identifier
+                tiffRequest.addResource(with: .photo, data: tiffData, options: tiffOptions)
+            }
+
+            idBox.set(request.placeholderForCreatedAsset?.localIdentifier)
+        }
+
+        return idBox.get() ?? UUID().uuidString
+    }
+
     nonisolated static func makeThumbnail(from payload: CapturedPhotoPayload, maxPixelSize: Int = 240) -> UIImage? {
         let data = payload.processedData ?? payload.rawData
         guard let data,

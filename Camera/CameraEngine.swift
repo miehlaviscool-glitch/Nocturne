@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import ImageIO
 import Observation
 import UIKit
 import UniformTypeIdentifiers
@@ -797,6 +798,9 @@ final class CameraEngine {
     private(set) var aidsOverlayImage: CGImage?
     private(set) var focusLoupeImage: CGImage?
 
+    var stackingConfig = StackingJobConfig(mode: .singleFrame, targetFrames: 1, alignment: .none)
+    private(set) var stackingProgress = StackingProgressState()
+
     let volumeShutterMonitor = VolumeShutterMonitor()
 
     private var controller: CaptureSessionController!
@@ -804,6 +808,9 @@ final class CameraEngine {
     private let notificationBag = NotificationBag()
     private var telemetryTask: Task<Void, Never>?
     private var scheduledCaptureTask: Task<Void, Never>?
+    private var stackingTask: Task<Void, Never>?
+    private var darkFrameContinuation: CheckedContinuation<Bool, Never>?
+    private var stopStackEarlyRequested = false
     private var reticleHideTask: Task<Void, Never>?
     private var toastHideTask: Task<Void, Never>?
 
@@ -904,6 +911,7 @@ final class CameraEngine {
 
     func handleSceneDidEnterBackground() async {
         cancelScheduledCapture()
+        cancelStacking()
         stopTelemetryLoop()
         volumeShutterMonitor.stop()
         #if targetEnvironment(simulator)
@@ -1107,15 +1115,35 @@ final class CameraEngine {
         }
     }
 
-    // MARK: - Shutter, Self-Timer & Intervalometer
+    // MARK: - Shutter, Self-Timer, Intervalometer & Computational Stacking
 
-    func triggerShutter(location: GeoCoordinateSnapshot?, rotationAngle: CGFloat) {
+    func triggerShutter(
+        location: GeoCoordinateSnapshot?,
+        rotationAngle: CGFloat,
+        thermalLevel: ThermalLevel = .nominal
+    ) {
+        if stackingProgress.isActive {
+            finishStackEarly()
+            return
+        }
+
         if isIntervalometerRunning || countdownRemaining != nil {
             cancelScheduledCapture()
             return
         }
 
         HapticsEngine.shared.shutterPress()
+
+        if stackingConfig.mode != .singleFrame {
+            startStackingCapture(
+                config: stackingConfig,
+                modeTitle: stackingConfig.mode.rawValue,
+                location: location,
+                rotationAngle: rotationAngle,
+                thermalLevel: thermalLevel
+            )
+            return
+        }
 
         if intervalometer.isEnabled {
             startIntervalometer(location: location, rotationAngle: rotationAngle)
@@ -1134,6 +1162,200 @@ final class CameraEngine {
         Task {
             await performSingleCapture(location: location, rotationAngle: rotationAngle)
         }
+    }
+
+    func confirmDarkFrameReady() {
+        darkFrameContinuation?.resume(returning: true)
+        darkFrameContinuation = nil
+    }
+
+    func skipDarkFrame() {
+        darkFrameContinuation?.resume(returning: false)
+        darkFrameContinuation = nil
+    }
+
+    func finishStackEarly() {
+        stopStackEarlyRequested = true
+    }
+
+    func cancelStacking() {
+        stopStackEarlyRequested = false
+        darkFrameContinuation?.resume(returning: false)
+        darkFrameContinuation = nil
+        stackingTask?.cancel()
+        stackingTask = nil
+        stackingProgress = StackingProgressState()
+    }
+
+    func startStackingCapture(
+        config: StackingJobConfig,
+        modeTitle: String,
+        location: GeoCoordinateSnapshot?,
+        rotationAngle: CGFloat,
+        thermalLevel: ThermalLevel
+    ) {
+        #if targetEnvironment(simulator)
+        showToast("Metal burst stacking requires physical iPhone camera hardware.")
+        return
+        #else
+        guard sessionState == .running, !stackingProgress.isActive else { return }
+
+        var effectiveConfig = config
+        let thermalCapped = ThermalPolicy.recommendedFrameCount(
+            requested: config.targetFrames,
+            thermalLevel: thermalLevel
+        )
+        if effectiveConfig.mode == .hdrExposureFusion {
+            effectiveConfig.targetFrames = max(3, effectiveConfig.hdrBracketEVs.count)
+        } else {
+            effectiveConfig.targetFrames = thermalCapped
+        }
+
+        if thermalCapped < config.targetFrames && effectiveConfig.mode != .hdrExposureFusion {
+            showToast("Thermal cap applied: \(thermalCapped) frames")
+        }
+
+        stopStackEarlyRequested = false
+        stackingProgress = StackingProgressState(
+            phase: effectiveConfig.useDarkFrame ? .waitingForDarkFrame : .stacking,
+            framesCaptured: 0,
+            framesAccepted: 0,
+            framesRejectedLucky: 0,
+            targetFrames: effectiveConfig.targetFrames,
+            estimatedSecondsRemaining: Double(effectiveConfig.targetFrames) * max(0.35, telemetry.shutterSeconds),
+            lastSharpnessScore: 0,
+            livePreview: nil,
+            activeModeName: modeTitle
+        )
+
+        stackingTask?.cancel()
+        stackingTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runStackingSession(
+                config: effectiveConfig,
+                location: location,
+                rotationAngle: rotationAngle
+            )
+        }
+        #endif
+    }
+
+    private func runStackingSession(
+        config: StackingJobConfig,
+        location: GeoCoordinateSnapshot?,
+        rotationAngle: CGFloat
+    ) async {
+        do {
+            let stacker = try StreamingMetalStacker(config: config)
+
+            // Optional user-guided dark frame calibration
+            if config.useDarkFrame {
+                let captureDark = await withCheckedContinuation { continuation in
+                    self.darkFrameContinuation = continuation
+                }
+                guard !Task.isCancelled else { return }
+
+                if captureDark {
+                    stackingProgress.phase = .capturingDarkFrame
+                    let darkPayload = try await controller.capturePhoto(
+                        format: .heif,
+                        location: nil,
+                        rotationAngle: rotationAngle
+                    )
+                    if let darkCG = Self.decodeCGImage(from: darkPayload) {
+                        await Task.detached(priority: .userInitiated) {
+                            stacker.setDarkFrame(darkCG)
+                        }.value
+                    }
+                    showToast("Dark frame calibrated — uncover lens")
+                    try? await Task.sleep(for: .seconds(1.5))
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            stackingProgress.phase = .stacking
+
+            let startTime = CFAbsoluteTimeGetCurrent()
+            let originalBias = controls.exposureBiasEV
+            let isHDR = config.mode == .hdrExposureFusion
+
+            for idx in 0..<config.targetFrames {
+                if Task.isCancelled || stopStackEarlyRequested {
+                    break
+                }
+
+                if isHDR && idx < config.hdrBracketEVs.count {
+                    controls.isoMode = .auto
+                    controls.shutterMode = .auto
+                    controls.exposureBiasEV = config.hdrBracketEVs[idx]
+                    await controller.applyControls(controls)
+                    try? await Task.sleep(for: .milliseconds(160))
+                }
+
+                let payload = try await controller.capturePhoto(
+                    format: .heif,
+                    location: nil,
+                    rotationAngle: rotationAngle
+                )
+
+                guard let cgImage = Self.decodeCGImage(from: payload) else { continue }
+                let shouldPreview = (idx == 0 || idx == config.targetFrames - 1 || idx.isMultiple(of: 2))
+
+                let stepResult = await Task.detached(priority: .userInitiated) {
+                    stacker.ingestFrame(cgImage, renderPreview: shouldPreview)
+                }.value
+
+                let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                let avgPerFrame = elapsed / Double(idx + 1)
+                let remaining = max(0, Double(config.targetFrames - (idx + 1)) * avgPerFrame)
+
+                stackingProgress.framesCaptured = stacker.framesCaptured
+                stackingProgress.framesAccepted = stacker.framesAccepted
+                stackingProgress.framesRejectedLucky = stacker.framesRejectedLucky
+                stackingProgress.estimatedSecondsRemaining = remaining
+                stackingProgress.lastSharpnessScore = stepResult.sharpness
+                if let preview = stepResult.preview {
+                    stackingProgress.livePreview = preview
+                }
+            }
+
+            if isHDR {
+                controls.exposureBiasEV = originalBias
+                await controller.applyControls(controls)
+            }
+
+            guard !Task.isCancelled else {
+                stackingProgress = StackingProgressState()
+                return
+            }
+
+            stackingProgress.phase = .finalizing
+            let output = try await Task.detached(priority: .userInitiated) {
+                try stacker.finalize()
+            }.value
+
+            lastThumbnail = UIImage(cgImage: output.previewImage)
+            let effectiveLoc = locationTaggingEnabled ? location : nil
+            _ = try await photoSaver.saveStackedOutput(output, location: effectiveLoc)
+
+            HapticsEngine.shared.success()
+            stackingProgress = StackingProgressState()
+            showToast("Saved \(output.framesAccepted)-frame 16-bit stack to Photos")
+        } catch {
+            if !Task.isCancelled {
+                HapticsEngine.shared.warning()
+                stackingProgress = StackingProgressState()
+                showToast("Stack failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func decodeCGImage(from payload: CapturedPhotoPayload) -> CGImage? {
+        guard let data = payload.processedData ?? payload.rawData,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
     func cancelScheduledCapture() {
