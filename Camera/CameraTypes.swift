@@ -95,23 +95,57 @@ struct CameraLensDescriptor: Identifiable, Equatable, Sendable {
     let id: String
     let localizedName: String
     let shortLabel: String
+    let deviceKind: CameraDeviceKind
+    let isVirtual: Bool
     let minISO: Float
     let maxISO: Float
     let minExposureSeconds: Double
     let maxExposureSeconds: Double
+    let minExposureBias: Float
+    let maxExposureBias: Float
+    let maxWhiteBalanceGain: Float
+    let maxPhotoWidth: Int32
+    let maxPhotoHeight: Int32
+    let supportsBayerRAW: Bool
+    let supportsProRAW: Bool
+
+    var maxPhotoMegapixels: Int {
+        let pixels = Double(maxPhotoWidth) * Double(maxPhotoHeight)
+        guard pixels > 0 else { return 12 }
+        return Int((pixels / 1_000_000.0).rounded())
+    }
+
+    var availableFormats: [CaptureOutputFormat] {
+        var formats: [CaptureOutputFormat] = [.heif, .jpeg]
+        if supportsBayerRAW {
+            formats.append(.bayerRAW)
+        }
+        if supportsProRAW {
+            formats.append(.appleProRAW)
+        }
+        if supportsBayerRAW || supportsProRAW {
+            formats.append(.rawPlusHEIF)
+        }
+        return formats
+    }
 }
 
 enum CameraEngineError: LocalizedError, Sendable {
     case noCameraAvailable
+    case lensNotFound
     case cannotAddVideoInput
     case cannotAddPhotoOutput
     case controllerDeallocated
     case inputCreationFailed(String)
+    case formatUnavailable(String)
+    case captureFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .noCameraAvailable:
             "No compatible back camera was found on this device."
+        case .lensNotFound:
+            "Selected lens is no longer available."
         case .cannotAddVideoInput:
             "Unable to attach the camera input to the capture session."
         case .cannotAddPhotoOutput:
@@ -120,6 +154,10 @@ enum CameraEngineError: LocalizedError, Sendable {
             "Camera controller was released during configuration."
         case .inputCreationFailed(let detail):
             "Could not open camera device: \(detail)"
+        case .formatUnavailable(let detail):
+            "Capture format unavailable: \(detail)"
+        case .captureFailed(let detail):
+            "Photo capture failed: \(detail)"
         }
     }
 }

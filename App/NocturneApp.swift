@@ -4,6 +4,8 @@ import SwiftUI
 struct NocturneApp: App {
     @State private var cameraEngine = CameraEngine()
     @State private var thermalMonitor = ThermalMonitor()
+    @State private var deviceStatus = DeviceStatusMonitor()
+    @State private var locationManager = LocationTagManager()
 
     private var isRunningUnitTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -18,7 +20,9 @@ struct NocturneApp: App {
                 } else {
                     ViewfinderView(
                         cameraEngine: cameraEngine,
-                        thermalMonitor: thermalMonitor
+                        thermalMonitor: thermalMonitor,
+                        deviceStatus: deviceStatus,
+                        locationManager: locationManager
                     )
                 }
             }

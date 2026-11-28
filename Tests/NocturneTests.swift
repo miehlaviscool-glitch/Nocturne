@@ -12,11 +12,9 @@ final class NocturneTests: XCTestCase {
     }
 
     func testJulianDateMatchesMeeusReferenceEpochs() {
-        // Meeus Chapter 7: 1957-10-04 19:26:24 UTC (Sputnik 1 launch) -> JD 2436116.31
         let sputnik = JulianDate.from(year: 1957, month: 10, day: 4, hour: 19, minute: 26, second: 24)
         XCTAssertEqual(sputnik, 2_436_116.31, accuracy: 1e-4)
 
-        // Meeus Example 12.a: 1987-04-10 00:00:00 UT -> JD 2446895.5, GMST = 197.693195 deg
         let meeusDate = JulianDate.from(year: 1987, month: 4, day: 10, hour: 0, minute: 0, second: 0)
         XCTAssertEqual(meeusDate, 2_446_895.5, accuracy: 1e-9)
 
@@ -47,7 +45,6 @@ final class NocturneTests: XCTestCase {
     }
 
     func testSigmaClippedMeanRejectsSatelliteTrailOutlier() {
-        // Nine exposures of a dark sky pixel (~100) with one bright satellite crossing (950)
         let samples: [Double] = [100, 102, 99, 101, 100, 98, 101, 100, 950]
         let unclipped = StackingMath.mean(samples)
         let clipped = StackingMath.sigmaClippedMean(samples, sigma: 2.5, iterations: 2)
@@ -94,5 +91,73 @@ final class NocturneTests: XCTestCase {
         XCTAssertNil(ThermalPolicy.warningMessage(for: .fair))
         XCTAssertNotNil(ThermalPolicy.warningMessage(for: .serious))
         XCTAssertNotNil(ThermalPolicy.warningMessage(for: .critical))
+    }
+
+    // MARK: - Milestone 2: Manual Controls, WB Gains & Lens Formats
+
+    func testWhiteBalanceGainsClamping() {
+        let clamped = WhiteBalanceMath.clampedGains(red: 0.2, green: 5.5, blue: .nan, maxGain: 4.0)
+        XCTAssertEqual(clamped.red, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(clamped.green, 4.0, accuracy: 1e-6)
+        XCTAssertEqual(clamped.blue, 1.0, accuracy: 1e-6)
+
+        XCTAssertEqual(WhiteBalanceMath.clampKelvin(1200), WhiteBalanceMath.minKelvin)
+        XCTAssertEqual(WhiteBalanceMath.clampKelvin(15000), WhiteBalanceMath.maxKelvin)
+        XCTAssertEqual(WhiteBalanceMath.clampTint(-500), WhiteBalanceMath.minTint)
+        XCTAssertEqual(WhiteBalanceMath.clampTint(300), WhiteBalanceMath.maxTint)
+    }
+
+    func testExposureFormattingAndLogScaleRoundTrip() {
+        XCTAssertEqual(ExposureFormatter.formatShutter(1.0 / 1000.0), "1/1000s")
+        XCTAssertEqual(ExposureFormatter.formatShutter(0.5), "0.5s")
+        XCTAssertEqual(ExposureFormatter.formatShutter(1.0), "1.0s")
+        XCTAssertEqual(ExposureFormatter.formatISO(1600.4), "1600")
+        XCTAssertEqual(ExposureFormatter.formatFocus(1.0, isInfinityLocked: true), "∞")
+        XCTAssertEqual(ExposureFormatter.formatFocus(0.42, isInfinityLocked: false), "0.42")
+        XCTAssertEqual(ExposureFormatter.formatKelvin(4020), "4000K")
+        XCTAssertEqual(ExposureFormatter.formatEV(0.01), "0.0 EV")
+        XCTAssertEqual(ExposureFormatter.formatEV(-1.5), "-1.5 EV")
+
+        let recovered = ExposureFormatter.logValue(
+            normalized: ExposureFormatter.normalizedLog(value: 800, min: 32, max: 6400),
+            min: 32,
+            max: 6400
+        )
+        XCTAssertEqual(recovered, 800, accuracy: 1e-6)
+    }
+
+    func testManualControlsRequirePhysicalLensPolicy() {
+        var state = ManualControlState()
+        XCTAssertFalse(state.requiresPhysicalLens)
+
+        state.focusMode = .infinityLock
+        XCTAssertTrue(state.requiresPhysicalLens)
+
+        state.focusMode = .auto
+        state.isoMode = .manual
+        XCTAssertTrue(state.requiresPhysicalLens)
+    }
+
+    func testLensDescriptorFormatsAndMegapixels() {
+        let proWide = CameraLensDescriptor(
+            id: "wide-48mp",
+            localizedName: "Back Wide Camera",
+            shortLabel: "1×",
+            deviceKind: .wide,
+            isVirtual: false,
+            minISO: 34,
+            maxISO: 3072,
+            minExposureSeconds: 1.0 / 8000.0,
+            maxExposureSeconds: 1.0,
+            minExposureBias: -8,
+            maxExposureBias: 8,
+            maxWhiteBalanceGain: 4.0,
+            maxPhotoWidth: 8064,
+            maxPhotoHeight: 6048,
+            supportsBayerRAW: true,
+            supportsProRAW: true
+        )
+        XCTAssertEqual(proWide.maxPhotoMegapixels, 49)
+        XCTAssertEqual(proWide.availableFormats, [.heif, .jpeg, .bayerRAW, .appleProRAW, .rawPlusHEIF])
     }
 }
