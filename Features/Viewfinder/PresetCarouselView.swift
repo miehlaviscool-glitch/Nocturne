@@ -67,10 +67,13 @@ struct PresetContextBar: View {
     let preset: CapturePreset
     let tripodState: TripodStabilityState
     let cameraEngine: CameraEngine
+    let latitude: Double
+    let longitude: Double
     let theme: NocturneTheme
     @Binding var selectedNDStops: SimulatedNDStops
     @Binding var starTrailsCometMode: Bool
     let onOpenEditor: () -> Void
+    let onOpenSkyPlanner: () -> Void
     let onApplyOptionsChanged: () -> Void
 
     var body: some View {
@@ -97,7 +100,14 @@ struct PresetContextBar: View {
                         }
                     }
 
-                    if let tip = preset.guidanceTips.first {
+                    if let liveAstroLine = liveCelestialSubtitle {
+                        Button(action: onOpenSkyPlanner) {
+                            Text(liveAstroLine)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(theme.accent)
+                                .lineLimit(1)
+                        }
+                    } else if let tip = preset.guidanceTips.first {
                         Text(tip)
                             .font(.system(size: 10))
                             .foregroundStyle(theme.secondaryText)
@@ -191,6 +201,59 @@ struct PresetContextBar: View {
                 .background(theme.hudBackground, in: Capsule())
             }
         }
+    }
+
+    private var liveCelestialSubtitle: String? {
+        let now = Date()
+        switch preset.specialBehavior {
+        case .moonSpotMeter:
+            let phase = SkyEphemeris.moonPhase(date: now)
+            let pos = SkyEphemeris.moonPosition(date: now, latitude: latitude, longitude: longitude)
+            return String(
+                format: "%@ · %d%% · ALT %+.0f° %@",
+                phase.phaseName,
+                phase.illuminationPercent,
+                pos.altitudeDegrees,
+                pos.compassDirection
+            )
+        case .milkyWayCore:
+            let core = SkyEphemeris.galacticCorePosition(date: now, latitude: latitude, longitude: longitude)
+            let report = SkyEphemeris.tonightReport(date: now, latitude: latitude, longitude: longitude)
+            let riseText = report.galacticCoreEvents.rise?.formatted(date: .omitted, time: .shortened) ?? "—"
+            return String(
+                format: "CORE ALT %+.0f° %@ · RISE %@",
+                core.altitudeDegrees,
+                core.compassDirection,
+                riseText
+            )
+        case .goldenHourCountdown:
+            let report = SkyEphemeris.tonightReport(date: now, latitude: latitude, longitude: longitude)
+            if let gh = report.solarEvents.goldenHourEveningStart {
+                return "GOLDEN HOUR · \(countdownLabel(to: gh, from: now))"
+            }
+            return nil
+        case .blueHourCountdown:
+            let report = SkyEphemeris.tonightReport(date: now, latitude: latitude, longitude: longitude)
+            if let bh = report.solarEvents.sunset {
+                return "BLUE HOUR · \(countdownLabel(to: bh, from: now))"
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private func countdownLabel(to target: Date, from now: Date) -> String {
+        let delta = target.timeIntervalSince(now)
+        if abs(delta) < 1800 {
+            return "ACTIVE NOW (\(target.formatted(date: .omitted, time: .shortened)))"
+        }
+        if delta > 0 {
+            let hrs = Int(delta) / 3600
+            let mins = (Int(delta) % 3600) / 60
+            return "IN \(hrs)h \(mins)m (\(target.formatted(date: .omitted, time: .shortened)))"
+        }
+        return target.formatted(date: .omitted, time: .shortened)
     }
 }
 

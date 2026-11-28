@@ -15,12 +15,22 @@ struct ViewfinderView: View {
 
     @State private var showManualDrawer = false
     @State private var showTimerSheet = false
+    @State private var showSkyPlanner = false
+    @State private var showARSkyOverlay = false
     @State private var editingPreset: CapturePreset?
     @State private var showEclipseSafetyWarning = false
     @State private var eclipseSafetyAcknowledged = false
     @State private var selectedNDStops: SimulatedNDStops = .nd16
     @State private var starTrailsCometMode: Bool = false
     @State private var currentRotationAngle: CGFloat = 90
+
+    private var effectiveLatitude: Double {
+        locationManager.latestLocation?.latitude ?? 37.7749
+    }
+
+    private var effectiveLongitude: Double {
+        locationManager.latestLocation?.longitude ?? -122.4194
+    }
 
     var body: some View {
         ZStack {
@@ -49,6 +59,19 @@ struct ViewfinderView: View {
                 lineColor: theme.primaryText.opacity(0.24)
             )
             .ignoresSafeArea()
+
+            // Live AR Sky Overlay (Sun, Moon, Milky Way Core + sky paths)
+            if showARSkyOverlay {
+                ARSkyOverlayView(
+                    latitude: effectiveLatitude,
+                    longitude: effectiveLongitude,
+                    headingDegrees: locationManager.latestHeadingDegrees ?? 180.0,
+                    cameraAltitudeDegrees: motionMonitor.altitudeDegrees,
+                    lensKind: cameraEngine.activeLens?.deviceKind,
+                    theme: theme
+                )
+                .ignoresSafeArea()
+            }
 
             // Digital Horizon Level
             if cameraEngine.aidsConfig.showHorizonLevel {
@@ -131,11 +154,16 @@ struct ViewfinderView: View {
                         preset: presetStore.selectedPreset,
                         tripodState: motionMonitor.tripodState,
                         cameraEngine: cameraEngine,
+                        latitude: effectiveLatitude,
+                        longitude: effectiveLongitude,
                         theme: theme,
                         selectedNDStops: $selectedNDStops,
                         starTrailsCometMode: $starTrailsCometMode,
                         onOpenEditor: {
                             editingPreset = presetStore.selectedPreset
+                        },
+                        onOpenSkyPlanner: {
+                            showSkyPlanner = true
                         },
                         onApplyOptionsChanged: {
                             selectAndApplyPreset(presetStore.selectedPreset)
@@ -177,6 +205,14 @@ struct ViewfinderView: View {
             PresetEditorSheet(basePreset: preset, presetStore: presetStore) { saved in
                 selectAndApplyPreset(saved)
             }
+        }
+        .sheet(isPresented: $showSkyPlanner) {
+            SkyPlannerView(
+                latitude: effectiveLatitude,
+                longitude: effectiveLongitude,
+                hasGPSFix: locationManager.latestLocation != nil,
+                theme: theme
+            )
         }
         .task {
             locationManager.requestWhenInUseAuthorization()
@@ -380,6 +416,24 @@ struct ViewfinderView: View {
     private var aidsToolbarRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                aidChip(
+                    title: "SKY",
+                    icon: "moon.stars.fill",
+                    isActive: showSkyPlanner
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    showSkyPlanner = true
+                }
+
+                aidChip(
+                    title: "AR",
+                    icon: "scope",
+                    isActive: showARSkyOverlay
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    showARSkyOverlay.toggle()
+                }
+
                 aidChip(
                     title: stackModeQuickLabel,
                     icon: "square.stack.3d.up.fill",

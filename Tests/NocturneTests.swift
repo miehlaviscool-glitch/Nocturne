@@ -410,4 +410,92 @@ final class NocturneTests: XCTestCase {
         XCTAssertFalse(meteor.evaluateMeteorStreak(lumaGrid: darkSky).triggered)
         XCTAssertFalse(meteor.evaluateMeteorStreak(lumaGrid: boltSky).triggered)
     }
+
+    // MARK: - Milestone 6: Offline Solar, Lunar, Galactic Core Ephemeris & AR Sky Projection
+
+    func testSolarEphemerisEquinoxAndSolstices() {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        // March 20, 2026 Vernal Equinox -> solar declination near 0 deg
+        let equinox = utc.date(from: DateComponents(year: 2026, month: 3, day: 20, hour: 15, minute: 0))!
+        let eqSun = SkyEphemeris.sunEquatorial(julianDate: JulianDate.from(date: equinox))
+        XCTAssertEqual(eqSun.declinationDegrees, 0.0, accuracy: 0.6)
+
+        // June 21, 2026 Summer Solstice -> solar declination near +23.44 deg
+        let juneSolstice = utc.date(from: DateComponents(year: 2026, month: 6, day: 21, hour: 12, minute: 0))!
+        let juneSun = SkyEphemeris.sunEquatorial(julianDate: JulianDate.from(date: juneSolstice))
+        XCTAssertEqual(juneSun.declinationDegrees, 23.44, accuracy: 0.35)
+
+        // Dec 21, 2026 Winter Solstice -> solar declination near -23.44 deg
+        let decSolstice = utc.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 12, minute: 0))!
+        let decSun = SkyEphemeris.sunEquatorial(julianDate: JulianDate.from(date: decSolstice))
+        XCTAssertEqual(decSun.declinationDegrees, -23.44, accuracy: 0.35)
+
+        // Solar noon at Greenwich (51.48°N, 0°E) on June solstice should be high in the South (~62° alt, ~180° az)
+        let noonPos = SkyEphemeris.sunPosition(date: juneSolstice, latitude: 51.48, longitude: 0.0)
+        XCTAssertEqual(noonPos.altitudeDegrees, 61.96, accuracy: 1.0)
+        XCTAssertEqual(noonPos.azimuthDegrees, 180.0, accuracy: 3.0)
+    }
+
+    func testLunarPhaseKnownNewAndFullMoons() {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        // April 8, 2024 18:21 UTC — Total Solar Eclipse (exact New Moon)
+        let newMoonDate = utc.date(from: DateComponents(year: 2024, month: 4, day: 8, hour: 18, minute: 21))!
+        let newMoon = SkyEphemeris.moonPhase(date: newMoonDate)
+        XCTAssertLessThan(newMoon.illuminationFraction, 0.02)
+
+        // April 23, 2024 23:49 UTC — Exact Full Moon
+        let fullMoonDate = utc.date(from: DateComponents(year: 2024, month: 4, day: 23, hour: 23, minute: 49))!
+        let fullMoon = SkyEphemeris.moonPhase(date: fullMoonDate)
+        XCTAssertGreaterThan(fullMoon.illuminationFraction, 0.98)
+        XCTAssertEqual(fullMoon.phaseName, "Full Moon")
+    }
+
+    func testGalacticCoreTransitAndTonightDashboard() {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        // Mid-July night at 35°N, 0°E: Galactic core (Dec -29°) transits due South around ~26° peak altitude
+        let julyDate = utc.date(from: DateComponents(year: 2026, month: 7, day: 15, hour: 22, minute: 0))!
+        let report = SkyEphemeris.tonightReport(date: julyDate, latitude: 35.0, longitude: 0.0)
+
+        XCTAssertEqual(report.timeline.count, 97)
+        XCTAssertTrue((0...100).contains(report.moonInterferenceScore))
+        XCTAssertNotNil(report.solarEvents.sunset)
+        XCTAssertNotNil(report.solarEvents.sunrise)
+        XCTAssertEqual(report.galacticCoreEvents.transitMaxAltitude, 26.0, accuracy: 1.5)
+    }
+
+    func testARSkyProjectorNorthWrapAndCenter() {
+        let size = CGSize(width: 400, height: 800)
+
+        // Target directly centered on camera pointing vector
+        let centered = ARSkyProjector.project(
+            targetAzimuthDeg: 180,
+            targetAltitudeDeg: 30,
+            cameraAzimuthDeg: 180,
+            cameraAltitudeDeg: 30,
+            fovHorizontalDeg: 64,
+            viewportSize: size
+        )
+        XCTAssertTrue(centered.isOnScreen)
+        XCTAssertEqual(centered.point.x, 200, accuracy: 0.5)
+        XCTAssertEqual(centered.point.y, 400, accuracy: 0.5)
+
+        // North wrap: camera at 355°, target at 10° -> +15° to the right of center
+        let wrapped = ARSkyProjector.project(
+            targetAzimuthDeg: 10,
+            targetAltitudeDeg: 0,
+            cameraAzimuthDeg: 355,
+            cameraAltitudeDeg: 0,
+            fovHorizontalDeg: 60,
+            viewportSize: size
+        )
+        XCTAssertTrue(wrapped.isOnScreen)
+        XCTAssertEqual(wrapped.deltaAzimuthDeg, 15.0, accuracy: 1e-6)
+        XCTAssertGreaterThan(wrapped.point.x, 200)
+    }
 }
