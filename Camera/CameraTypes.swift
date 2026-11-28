@@ -48,7 +48,7 @@ enum CameraInterruptionReason: String, Equatable, Sendable {
             self = .multipleForegroundApps
         case .videoDeviceNotAvailableDueToSystemPressure:
             self = .systemPressure
-        @unknown default:
+        default:
             self = .unknown
         }
     }

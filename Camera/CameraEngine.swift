@@ -227,7 +227,7 @@ final class CameraEngine {
             object: session,
             queue: .main
         ) { [weak self] notification in
-            let rawReason = (notification.userInfo?[AVCaptureSession.interruptionReasonKey] as? NSNumber)?.intValue
+            let rawReason = (notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber)?.intValue
             let reason = CameraInterruptionReason(avReasonRawValue: rawReason)
             Task { @MainActor [weak self] in
                 self?.sessionState = .interrupted(reason)
@@ -252,7 +252,7 @@ final class CameraEngine {
             object: session,
             queue: .main
         ) { [weak self] notification in
-            let nsError = notification.userInfo?[AVCaptureSession.errorKey] as? NSError
+            let nsError = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
             let description = nsError?.localizedDescription ?? "Unknown capture session error."
             let shouldAttemptRecovery = nsError?.code == AVError.Code.mediaServicesWereReset.rawValue
             Task { @MainActor [weak self] in

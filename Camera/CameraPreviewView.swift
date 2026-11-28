@@ -43,7 +43,7 @@ final class PreviewLayerHostView: UIView {
             0
         case .landscapeLeft:
             180
-        @unknown default:
+        default:
             90
         }
     }
