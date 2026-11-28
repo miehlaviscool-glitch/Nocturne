@@ -9,6 +9,8 @@ struct ViewfinderView: View {
     let motionMonitor: MotionStabilityMonitor
     let theme: NocturneTheme
     let presetStore: PresetStore
+    let settingsStore: AppSettingsStore
+    let galleryStore: SessionGalleryStore
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
@@ -17,6 +19,9 @@ struct ViewfinderView: View {
     @State private var showTimerSheet = false
     @State private var showSkyPlanner = false
     @State private var showARSkyOverlay = false
+    @State private var showSettings = false
+    @State private var showGallery = false
+    @State private var showOnboarding = false
     @State private var editingPreset: CapturePreset?
     @State private var showEclipseSafetyWarning = false
     @State private var eclipseSafetyAcknowledged = false
@@ -214,7 +219,48 @@ struct ViewfinderView: View {
                 theme: theme
             )
         }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(
+                settingsStore: settingsStore,
+                cameraEngine: cameraEngine,
+                theme: theme,
+                onReplayOnboarding: {
+                    showOnboarding = true
+                }
+            )
+        }
+        .sheet(isPresented: $showGallery) {
+            SessionGalleryView(store: galleryStore, theme: theme)
+        }
+        .fullScreenCover(isPresented: $showOnboarding) {
+            OnboardingView(theme: theme) {
+                settingsStore.data.hasCompletedOnboarding = true
+                showOnboarding = false
+            }
+        }
         .task {
+            settingsStore.apply(to: cameraEngine, theme: theme)
+            if !settingsStore.data.hasCompletedOnboarding {
+                showOnboarding = true
+            }
+            cameraEngine.onCaptureLogged = { event, thumb in
+                guard settingsStore.data.saveSessionHistory else { return }
+                galleryStore.recordCapture(
+                    presetName: event.presetName,
+                    modeLabel: event.modeLabel,
+                    lensName: event.lensName,
+                    iso: event.iso,
+                    shutterSeconds: event.shutterSeconds,
+                    framesCaptured: event.framesCaptured,
+                    framesAccepted: event.framesAccepted,
+                    framesRejectedLucky: event.framesRejectedLucky,
+                    formatLabel: event.formatLabel,
+                    exported16BitTIFF: event.exported16BitTIFF,
+                    exportedTimelapse: event.exportedTimelapse,
+                    photoAssetID: event.photoAssetID,
+                    thumbnail: thumb
+                )
+            }
             locationManager.requestWhenInUseAuthorization()
             deviceStatus.refreshStorage()
             motionMonitor.start()
@@ -416,6 +462,15 @@ struct ViewfinderView: View {
     private var aidsToolbarRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                aidChip(
+                    title: "SET",
+                    icon: "gearshape.fill",
+                    isActive: showSettings
+                ) {
+                    HapticsEngine.shared.buttonTap()
+                    showSettings = true
+                }
+
                 aidChip(
                     title: "SKY",
                     icon: "moon.stars.fill",
@@ -629,26 +684,32 @@ struct ViewfinderView: View {
 
     private var shutterControlBar: some View {
         HStack(alignment: .center, spacing: 20) {
-            ZStack {
-                if let thumb = cameraEngine.lastThumbnail {
-                    Image(uiImage: thumb)
-                        .resizable()
-                        .scaledToFill()
-                        .colorMultiply(theme.isRedNightMode ? Color(red: 1.0, green: 0.25, blue: 0.25) : .white)
-                } else {
-                    Image(systemName: "photo.on.rectangle")
-                        .font(.title3)
-                        .foregroundStyle(theme.secondaryText)
+            Button {
+                HapticsEngine.shared.buttonTap()
+                showGallery = true
+            } label: {
+                ZStack {
+                    if let thumb = cameraEngine.lastThumbnail
+                        ?? galleryStore.records.first.flatMap({ galleryStore.thumbnailImage(for: $0) }) {
+                        Image(uiImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                            .colorMultiply(theme.isRedNightMode ? Color(red: 1.0, green: 0.25, blue: 0.25) : .white)
+                    } else {
+                        Image(systemName: "photo.on.rectangle")
+                            .font(.title3)
+                            .foregroundStyle(theme.secondaryText)
+                    }
                 }
+                .frame(width: 48, height: 48)
+                .background(theme.hudBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.hudBorder, lineWidth: 1)
+                )
             }
-            .frame(width: 48, height: 48)
-            .background(theme.hudBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(theme.hudBorder, lineWidth: 1)
-            )
-            .accessibilityLabel("Last captured photo preview")
+            .accessibilityLabel("Open capture session gallery")
 
             Button {
                 HapticsEngine.shared.buttonTap()

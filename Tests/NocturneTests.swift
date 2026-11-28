@@ -498,4 +498,53 @@ final class NocturneTests: XCTestCase {
         XCTAssertEqual(wrapped.deltaAzimuthDeg, 15.0, accuracy: 1e-6)
         XCTAssertGreaterThan(wrapped.point.x, 200)
     }
+
+    // MARK: - Milestone 7: Settings Persistence & In-App Session Gallery
+
+    func testAppSettingsCodableRoundTrip() throws {
+        var settings = AppSettingsData()
+        settings.hasCompletedOnboarding = true
+        settings.defaultFormat = .rawPlusHEIF
+        settings.gridType = .goldenRatio
+        settings.redNightModeEnabled = true
+        settings.stackingQuality = .maximum
+        settings.alwaysExport16BitTIFF = true
+
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(AppSettingsData.self, from: encoded)
+        XCTAssertEqual(decoded, settings)
+    }
+
+    @MainActor
+    func testSessionGalleryStorePersistenceAndDeletion() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nocturne-gallery-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SessionGalleryStore(baseDirectory: tempDir)
+        store.recordCapture(
+            presetName: "Milky Way",
+            modeLabel: "Sigma-Clipped Mean",
+            lensName: "Back Wide Camera",
+            iso: 3200,
+            shutterSeconds: 1.0,
+            framesCaptured: 45,
+            framesAccepted: 45,
+            framesRejectedLucky: 0,
+            formatLabel: "HEIF + 16-bit TIFF",
+            exported16BitTIFF: true,
+            exportedTimelapse: false,
+            photoAssetID: "asset-1",
+            thumbnail: nil
+        )
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertTrue(store.records[0].isStacked)
+
+        let reloaded = SessionGalleryStore(baseDirectory: tempDir)
+        XCTAssertEqual(reloaded.records.count, 1)
+        XCTAssertEqual(reloaded.records[0].presetName, "Milky Way")
+
+        reloaded.delete(id: reloaded.records[0].id)
+        XCTAssertTrue(reloaded.records.isEmpty)
+    }
 }

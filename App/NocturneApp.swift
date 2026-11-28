@@ -9,6 +9,8 @@ struct NocturneApp: App {
     @State private var motionMonitor = MotionStabilityMonitor()
     @State private var theme = NocturneTheme()
     @State private var presetStore = PresetStore()
+    @State private var settingsStore = AppSettingsStore()
+    @State private var galleryStore = SessionGalleryStore()
 
     private var isRunningUnitTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -28,7 +30,9 @@ struct NocturneApp: App {
                         locationManager: locationManager,
                         motionMonitor: motionMonitor,
                         theme: theme,
-                        presetStore: presetStore
+                        presetStore: presetStore,
+                        settingsStore: settingsStore,
+                        galleryStore: galleryStore
                     )
                 }
             }

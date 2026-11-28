@@ -1,3 +1,4 @@
+import AudioToolbox
 import AVFoundation
 import CoreMedia
 import Foundation
@@ -825,6 +826,26 @@ final class CameraEngine {
     var selfTimer: SelfTimerOption = .off
     var intervalometer = IntervalometerSettings()
     var locationTaggingEnabled: Bool = true
+    var shutterSoundEnabled: Bool = false
+    var stackingQualityPreference: StackingQualityPreference = .balanced
+    var alwaysExport16BitTIFF: Bool = false
+
+    struct CaptureLogEvent: Sendable {
+        let presetName: String
+        let modeLabel: String
+        let lensName: String
+        let iso: Float
+        let shutterSeconds: Double
+        let framesCaptured: Int
+        let framesAccepted: Int
+        let framesRejectedLucky: Int
+        let formatLabel: String
+        let exported16BitTIFF: Bool
+        let exportedTimelapse: Bool
+        let photoAssetID: String?
+    }
+    var onCaptureLogged: (@MainActor (CaptureLogEvent, UIImage?) -> Void)?
+    var activePresetName: String = PresetCatalog.standardPro.name
 
     private(set) var isCapturing: Bool = false
     private(set) var countdownRemaining: Int?
@@ -1211,9 +1232,10 @@ final class CameraEngine {
         _ preset: CapturePreset,
         ndStops: SimulatedNDStops = .nd16,
         cometTrailsOverride: Bool? = nil,
-        quality: StackingQualityPreference = .balanced
+        quality: StackingQualityPreference? = nil
     ) async {
         disarmLightning()
+        activePresetName = preset.name
         activeSpecialBehavior = preset.specialBehavior
         exportStarTrailsTimelapse = preset.stacking.exportTimelapseVideo
 
@@ -1270,10 +1292,13 @@ final class CameraEngine {
         }
 
         stackingConfig = preset.makeStackingJobConfig(
-            quality: quality,
+            quality: quality ?? stackingQualityPreference,
             ndStops: ndStops,
             cometTrailsOverride: cometTrailsOverride
         )
+        if alwaysExport16BitTIFF {
+            stackingConfig.export16BitTIFF = true
+        }
 
         pushControlsToHardware()
         showToast("Preset: \(preset.name)")
@@ -1416,6 +1441,10 @@ final class CameraEngine {
         guard sessionState == .running, !stackingProgress.isActive else { return }
 
         var effectiveConfig = config
+        effectiveConfig.quality = stackingQualityPreference
+        if alwaysExport16BitTIFF {
+            effectiveConfig.export16BitTIFF = true
+        }
         let thermalCapped = ThermalPolicy.recommendedFrameCount(
             requested: config.targetFrames,
             thermalLevel: thermalLevel
@@ -1570,16 +1599,37 @@ final class CameraEngine {
                 try stacker.finalize()
             }.value
 
-            lastThumbnail = UIImage(cgImage: output.previewImage)
+            let previewUIImage = UIImage(cgImage: output.previewImage)
+            lastThumbnail = previewUIImage
             let effectiveLoc = locationTaggingEnabled ? location : nil
-            _ = try await photoSaver.saveStackedOutput(output, location: effectiveLoc)
+            let assetID = try await photoSaver.saveStackedOutput(output, location: effectiveLoc)
 
             var exportedVideo = false
             if let exporter = timelapseExporter {
                 exportedVideo = (await exporter.finishAndSaveToPhotos()) != nil
             }
 
+            if shutterSoundEnabled {
+                AudioServicesPlaySystemSound(1108)
+            }
             HapticsEngine.shared.success()
+            onCaptureLogged?(
+                CaptureLogEvent(
+                    presetName: activePresetName,
+                    modeLabel: config.mode.displayName,
+                    lensName: activeLens?.localizedName ?? "Camera",
+                    iso: telemetry.iso,
+                    shutterSeconds: telemetry.shutterSeconds,
+                    framesCaptured: stacker.framesCaptured,
+                    framesAccepted: output.framesAccepted,
+                    framesRejectedLucky: output.framesRejectedLucky,
+                    formatLabel: output.tiff16BitData != nil ? "HEIF + 16-bit TIFF" : "16-bit HEIF",
+                    exported16BitTIFF: output.tiff16BitData != nil,
+                    exportedTimelapse: exportedVideo,
+                    photoAssetID: assetID
+                ),
+                previewUIImage
+            )
             stackingProgress = StackingProgressState()
             if exportedVideo {
                 showToast("Saved \(output.framesAccepted)-frame stack + MP4 timelapse")
@@ -1694,11 +1744,32 @@ final class CameraEngine {
                 location: effectiveLocation,
                 rotationAngle: rotationAngle
             )
-            if let thumb = PhotoLibrarySaver.makeThumbnail(from: payload) {
+            let thumb = PhotoLibrarySaver.makeThumbnail(from: payload)
+            if let thumb {
                 lastThumbnail = thumb
             }
-            _ = try await photoSaver.save(payload: payload)
+            let assetID = try await photoSaver.save(payload: payload)
+            if shutterSoundEnabled {
+                AudioServicesPlaySystemSound(1108)
+            }
             HapticsEngine.shared.success()
+            onCaptureLogged?(
+                CaptureLogEvent(
+                    presetName: activePresetName,
+                    modeLabel: "Single Frame",
+                    lensName: payload.lensName,
+                    iso: payload.iso,
+                    shutterSeconds: payload.shutterSeconds,
+                    framesCaptured: 1,
+                    framesAccepted: 1,
+                    framesRejectedLucky: 0,
+                    formatLabel: formatToUse.shortLabel,
+                    exported16BitTIFF: false,
+                    exportedTimelapse: false,
+                    photoAssetID: assetID
+                ),
+                thumb
+            )
             showToast("Saved \(formatToUse.shortLabel) to Photos")
         } catch {
             HapticsEngine.shared.warning()
